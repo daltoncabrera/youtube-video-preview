@@ -25,11 +25,19 @@
                 "https://www.youtube.com/*"
             ],
             "js": [
+                "state-store.js",
+                "playlist-reader.js",
                 "content.js"
             ],
             "css": [
                 "styles.css"
             ],
+            "all_frames": true
+        },
+        {
+            "matches": ["https://www.youtube.com/*"],
+            "js": ["preview-interactions.js"],
+            "run_at": "document_start",
             "all_frames": true
         }
     ],

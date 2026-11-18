@@ -158,15 +158,27 @@
 
         var player;
         var playerReady = false;
-        var pendingPlayerCommand = null;
+        var pendingVideoId = null;
+        var pendingPlaybackAction = null;
+        var currentVideoId = videoId;
+        var playerLoadFailed = false;
 
         function isAllowedYouTubeOrigin(origin) {
             return /^https:\/\/([a-z0-9-]+\.)?youtube\.com$/i.test(origin);
         }
 
         function executePlayerCommand(command) {
-            if (!playerReady || !player || !command) {
-                pendingPlayerCommand = command;
+            if (!command) return;
+            if (command.action === 'loadVideo' && !/^[A-Za-z0-9_-]{11}$/.test(command.videoId || '')) return;
+            if (!playerReady || !player) {
+                if (command.action === 'loadVideo') {
+                    pendingVideoId = command.videoId;
+                    // Loading a new video starts playback, superseding an older pause.
+                    pendingPlaybackAction = 'play';
+                    if (playerLoadFailed) showPlayerError('Could not load the player. Open the video on YouTube or reload this page.');
+                } else if (command.action === 'play' || command.action === 'pause') {
+                    pendingPlaybackAction = command.action;
+                }
                 return;
             }
 
@@ -176,6 +188,8 @@
                 player.playVideo();
             } else if (command.action === 'loadVideo'
                 && /^[A-Za-z0-9_-]{11}$/.test(command.videoId || '')) {
+                currentVideoId = command.videoId;
+                showPlayerTarget();
                 player.loadVideoById(command.videoId);
             }
         }
@@ -191,10 +205,17 @@
         if (videoId) {
             // --- PLAYER MODE ---
             playerContainer.style.display = 'block';
+            const playerTarget = document.createElement('div');
+            playerTarget.id = 'youtube-player';
+            playerContainer.appendChild(playerTarget);
 
             // Load YouTube IFrame Player API code asynchronously
             var tag = document.createElement('script');
             tag.src = "https://www.youtube.com/iframe_api";
+            tag.onerror = () => {
+                playerLoadFailed = true;
+                showPlayerError('Could not load the player. Check your connection and try again.');
+            };
             var firstScriptTag = document.getElementsByTagName('script')[0];
             firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
 
@@ -204,7 +225,7 @@
             // We ignore autoplay param here in construction because we handle it via JS API
 
             function onYouTubeIframeAPIReady() {
-                player = new YT.Player('player-container', {
+                player = new YT.Player('youtube-player', {
                     height: '100%',
                     width: '100%',
                     videoId: videoId,
@@ -227,13 +248,21 @@
                 // Programmatic Click/Play attempt
                 // Most browsers block unmuted autoplay, but simulated clicks works sometimes if recent interaction
                 // Or we can try to mute first if unmuted fails
-                event.target.playVideo();
                 playerReady = true;
-                if (pendingPlayerCommand) {
-                    const command = pendingPlayerCommand;
-                    pendingPlayerCommand = null;
-                    executePlayerCommand(command);
+                const nextVideo = pendingVideoId;
+                const playbackAction = pendingPlaybackAction;
+                pendingVideoId = null;
+                pendingPlaybackAction = null;
+                if (playbackAction === 'pause') {
+                    currentVideoId = nextVideo || currentVideoId;
+                    showPlayerTarget();
+                    // Cueing does not start playback, unlike loadVideoById.
+                    player.cueVideoById(currentVideoId);
+                    return;
                 }
+                if (nextVideo) executePlayerCommand({ action: 'loadVideo', videoId: nextVideo });
+                if (playbackAction) executePlayerCommand({ action: playbackAction });
+                else if (!nextVideo) event.target.playVideo();
             }
 
             function onPlayerStateChange(event) {
@@ -251,15 +280,35 @@
             }
 
             function onPlayerError(event) {
-                // Error 150 or 101 means embed restricted
-                if (event.data === 150 || event.data === 101) {
-                    playerContainer.innerHTML = `
+                const restricted = event.data === 150 || event.data === 101;
+                showPlayerError(restricted ? 'Video requires full player.' : 'This video could not be played.');
+            }
+
+            function showPlayerTarget() {
+                document.getElementById('player-error')?.remove();
+                const target = document.getElementById('youtube-player');
+                if (target) target.style.display = 'block';
+            }
+
+            function showPlayerError(message) {
+                // Keep the API target in the DOM so Next can recover by loading
+                // another video without rebuilding the surrounding host frame.
+                const target = document.getElementById('youtube-player');
+                if (target) target.style.display = 'none';
+                let errorPanel = document.getElementById('player-error');
+                if (!errorPanel) {
+                    errorPanel = document.createElement('div');
+                    errorPanel.id = 'player-error';
+                    errorPanel.style.height = '100%';
+                    playerContainer.appendChild(errorPanel);
+                }
+                errorPanel.innerHTML = `
                         <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:100%; color:#aaa; text-align:center;">
-                            <p style="margin-bottom:20px;">Video requires full player.</p>
-                            <a href="https://www.youtube.com/watch?v=${videoId}" target="_blank" class="btn" style="background:#cc0000; padding:10px 20px;">Open on YouTube</a>
+                            <p style="margin-bottom:20px;"></p>
+                            <a href="https://www.youtube.com/watch?v=${pendingVideoId || currentVideoId}" target="_blank" rel="noopener" class="btn" style="background:#cc0000; padding:10px 20px;">Open on YouTube</a>
                         </div>
                     `;
-                }
+                errorPanel.querySelector('p').textContent = message;
             }
         } else {
             // --- LANDING PAGE MODE ---

@@ -194,6 +194,20 @@ yt-lockup-view-model:hover .yt-preview-wrapper {
 .yt-preview-wrapper.bottom-left { bottom: 8px; left: 8px; }
 .yt-preview-wrapper.bottom-right { bottom: 8px; right: 8px; }
 
+:is(ytd-thumbnail, yt-thumbnail-view-model, #thumbnail, ytd-rich-item-renderer,
+    ytd-grid-video-renderer, ytd-compact-video-renderer, ytd-video-renderer,
+    ytd-playlist-video-renderer, ytd-playlist-panel-video-renderer,
+    ytd-reel-item-renderer, yt-lockup-view-model):focus-within .yt-preview-wrapper,
+.yt-preview-wrapper:focus-within {
+    display: block !important;
+}
+
+.yt-preview-btn-main:focus-visible,
+.yt-preview-dropdown-item:focus-visible {
+    outline: 2px solid #3ea6ff;
+    outline-offset: 2px;
+}
+
 .yt-preview-btn-main {
     position: relative;
     z-index: 2147483647;
@@ -258,6 +272,8 @@ yt-lockup-view-model:hover .yt-preview-wrapper {
 }
 
 .yt-preview-btn-main:hover + .yt-preview-dropdown,
+.yt-preview-wrapper.interaction-active > .yt-preview-dropdown,
+.yt-preview-wrapper:focus-within > .yt-preview-dropdown,
 .yt-preview-dropdown:hover {
     display: block;
 }
@@ -363,7 +379,8 @@ yt-lockup-view-model:hover .yt-preview-wrapper {
     overflow: hidden;
 }
 
-.yt-preview-submenu:hover .yt-preview-submenu-content {
+.yt-preview-submenu:hover .yt-preview-submenu-content,
+.yt-preview-submenu:focus-within .yt-preview-submenu-content {
     display: block;
 }
 

@@ -1,0 +1,11 @@
+{
+  "name": "youtube-video-preview",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/*.test.cjs",
+    "check": "node --check youtube_preview_popup/content.js && node --check youtube_preview_popup/popup.js && node --check youtube_preview_popup/background.js && node --check youtube_preview_popup/state-store.js && node --check youtube_preview_popup/preview-interactions.js && node --check youtube_preview_popup/playlist-reader.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

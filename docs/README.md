@@ -3,7 +3,7 @@
 This is a minimalist project designed to serve as a "Playback Proxy" for the **Youtube Preview Popup** extension.
 
 ## What is it for?
-By hosting this file on a public server (outside the extension), we "bypass" YouTube's restrictions, as the video will load as if it were on a normal website (like a blog or news site), which is allowed.
+Hosting this page outside the extension gives YouTube's official embedded player a normal website context. It does not override a video's embedding restrictions; restricted or unavailable videos show a link to open the current video on YouTube.
 
 ## How to use it
 
@@ -26,4 +26,6 @@ It's free and takes 1 minute.
 ## Testing
 You can test that it works by visiting:
 `https://YOUR-DOMAIN.com/?v=dQw4w9WgXcQ`
-( It should load the video automatically).
+(The player attempts autoplay; browser autoplay restrictions may require a click.)
+
+Run `npm test` from the repository root for player command-order and error-recovery regression tests. These tests simulate YouTube's API, including its replacement of the player target with an iframe. Publish changes in this folder to the configured player host before testing them through the extension.

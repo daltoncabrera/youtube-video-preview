@@ -1,7 +1,8 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 
 <head>
+    <meta charset="UTF-8">
     <title>YouTube Preview Settings</title>
     <style>
         body {
@@ -92,7 +93,7 @@
     </button>
 
     <div class="option-group">
-        <label style="display: block; margin-bottom: 5px;">Button Position:</label>
+        <label for="btn-pos" style="display: block; margin-bottom: 5px;">Button Position:</label>
         <select id="btn-pos"
             style="width: 100%; padding: 5px; background: #333; color: white; border: 1px solid #555; margin-bottom: 15px;">
             <option value="top-left">Top Left (Default)</option>
@@ -127,6 +128,14 @@
 
     <div class="option-group">
         <label class="radio-label" style="display:flex; align-items:center;">
+            <input type="checkbox" id="clear-queue-on-pip-close">
+            Clear queue when PiP closes
+        </label>
+        <div class="info" style="margin-left: 25px;">Off by default. Saved playlists are kept.</div>
+    </div>
+
+    <div class="option-group">
+        <label class="radio-label" style="display:flex; align-items:center;">
             <input type="checkbox" id="restore-preview-prompt">
             Ask to restore Preview after reload
         </label>
@@ -157,13 +166,13 @@
         <div class="info" style="margin-left: 25px;">Injects into page. Requires valid proxy to bypass blocks.</div>
 
         <div class="option-group" style="margin-left: 25px; margin-top: 15px;">
-            <label>Custom Proxy URL:</label>
+            <label for="proxy-url">Custom Proxy URL:</label>
             <input type="text" id="proxy-url" placeholder="https://daltoncabrera.github.io/youtube-video-preview">
         </div>
 
         <div id="embed-settings" class="sub-option visible">
             <!-- Size and Position only relevant for Embedded Mode -->
-            <label style="margin-top: 10px; display: block;">Default Size:</label>
+            <label for="def-size" style="margin-top: 10px; display: block;">Default Size:</label>
             <select id="def-size"
                 style="width: 100%; padding: 5px; background: #333; color: white; border: 1px solid #555;">
                 <option value="small">Small (480x270)</option>
@@ -171,7 +180,7 @@
                 <option value="large">Large (854x480)</option>
             </select>
 
-            <label style="margin-top: 10px; display: block;">Default Position:</label>
+            <label for="def-pos" style="margin-top: 10px; display: block;">Default Position:</label>
             <select id="def-pos"
                 style="width: 100%; padding: 5px; background: #333; color: white; border: 1px solid #555;">
                 <option value="top-left">Top Left</option>
@@ -183,7 +192,7 @@
         </div>
     </div>
 
-    <div id="save-status"></div>
+    <div id="save-status" role="status" aria-live="polite"></div>
 
     <script src="popup.js"></script>
 </body>

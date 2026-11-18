@@ -17,9 +17,14 @@ Tired of opening new tabs just to check a video? With **YouTube Preview Popup**,
 ### Always-on-Top Picture-in-Picture
 Watch videos in a native floating window that stays visible while you browse, work, or scroll through YouTube. The video follows you everywhere.
 
+Moving the pointer over or out of PiP keeps your current app in focus. Use **Focus YouTube tab** to activate the original YouTube tab and its browser window.
+
+Enable **Clear queue when PiP closes** in settings to empty the queue after closing PiP. It is off by default, keeps saved playlists, and preserves the queue when replacing PiP with another video or reloading YouTube.
+
 ### Smart Queue System
 - **Add videos to queue** without interrupting current playback
 - **Insert next** or **add to end** of your queue
+- Queue actions only add videos; use **Preview Now** or **Open Preview** to start playback
 - Build your playlist on-the-fly as you discover videos
 - Queue position and active source are stored locally and shared across YouTube tabs
 
@@ -42,8 +47,12 @@ Watch videos in a native floating window that stays visible while you browse, wo
 ### Auto-Skip Ads
 Attempts to click available skip controls and temporarily speeds ads in embedded players. It can be disabled in settings.
 
+Your previous speed and mute setting are restored when an ad finishes naturally or is skipped. After a short transition check, acceleration resumes for a newly identified ad or an ad that continues after an unsuccessful skip. Stale ad classes or a video source change alone cannot restart acceleration on the main video.
+
 ### Playlist Import
-Watching a YouTube playlist? Import all videos to your queue or create a new list with one click.
+On a playlist thumbnail, **Insert next** and **Add to end** add its first playable video. **Add whole playlist to end** reads the accessible playlist pages and adds their videos without starting playback. Saved queue order and the playing video are preserved. Automatic YouTube mixes only support adding the first video.
+
+The import dialog on an open playlist page still imports the entries currently loaded on that page. Scroll through long playlists to load additional entries before using that dialog.
 
 ---
 
@@ -79,13 +88,14 @@ Watching a YouTube playlist? Import all videos to your queue or create a new lis
 
 ---
 
-## Keyboard-Free Navigation
+## Navigation
 
-All controls are accessible via mouse:
+Use the mouse or keyboard to navigate:
 - Hover to reveal controls
 - Click to navigate between videos
 - Drag to reposition the player (embedded mode)
 - Toggle shuffle and repeat with one click
+- Focus a video card to reveal Preview; Arrow Down enters its dropdown, Tab moves between actions, and Escape closes it
 
 ---
 

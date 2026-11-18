@@ -10,99 +10,128 @@ document.addEventListener('DOMContentLoaded', () => {
     const autoSkipCheckbox = document.getElementById('auto-skip');
     const repeatCheckbox = document.getElementById('repeat-mode');
     const shuffleCheckbox = document.getElementById('shuffle-mode');
+    const clearQueueOnPiPCloseCheckbox = document.getElementById('clear-queue-on-pip-close');
     const restorePromptCheckbox = document.getElementById('restore-preview-prompt');
     const status = document.getElementById('save-status');
     const openPreviewBtn = document.getElementById('open-preview-btn');
 
     // Handle Open Preview button click
     openPreviewBtn.addEventListener('click', async () => {
-        // Get queue and lists from storage
-        const data = await chrome.storage.local.get(['ytPreviewQueue', 'ytPreviewLists', 'ytPreviewActiveSource', 'ytPreviewCurrentIndex']);
+        openPreviewBtn.disabled = true;
+        try {
+            // Get queue and lists from storage
+            const data = await chrome.storage.local.get(['ytPreviewQueue', 'ytPreviewLists', 'ytPreviewActiveSource', 'ytPreviewCurrentIndex']);
 
-        let videoId = null;
-        let source = null;
-        let index = 0;
+            let videoId = null;
+            let source = null;
+            let index = 0;
 
-        const queue = data.ytPreviewQueue || [];
-        const lists = data.ytPreviewLists || {};
-        const listIds = Object.keys(lists);
+            const queue = data.ytPreviewQueue || [];
+            const lists = data.ytPreviewLists || {};
+            const listIds = Object.keys(lists);
 
-        const savedSource = data.ytPreviewActiveSource;
-        const savedIndex = Number.isInteger(data.ytPreviewCurrentIndex) ? data.ytPreviewCurrentIndex : 0;
+            const savedSource = data.ytPreviewActiveSource;
+            const savedIndex = Number.isInteger(data.ytPreviewCurrentIndex) ? data.ytPreviewCurrentIndex : 0;
 
-        // Resume the active source first; fall back to queue, then newest non-empty list.
-        if (savedSource === 'queue' && queue.length > 0) {
-            index = Math.min(Math.max(savedIndex, 0), queue.length - 1);
-            videoId = queue[index];
-            source = 'queue';
-        } else if (savedSource?.startsWith('list:') && lists[savedSource.slice(5)]?.items?.length) {
-            const activeList = lists[savedSource.slice(5)];
-            index = Math.min(Math.max(savedIndex, 0), activeList.items.length - 1);
-            videoId = activeList.items[index];
-            source = savedSource;
-        } else if (queue.length > 0) {
-            videoId = queue[0];
-            source = 'queue';
-            index = 0;
-        } else if (listIds.length > 0) {
-            // Get the last list (most recently created)
-            const lastListId = listIds[listIds.length - 1];
-            const lastList = lists[lastListId];
-            if (lastList && lastList.items && lastList.items.length > 0) {
-                videoId = lastList.items[0];
-                source = `list:${lastListId}`;
+            // Resume the active source first; fall back to queue, then newest non-empty list.
+            if (savedSource === 'queue' && queue.length > 0) {
+                index = Math.min(Math.max(savedIndex, 0), queue.length - 1);
+                videoId = queue[index];
+                source = 'queue';
+            } else if (savedSource?.startsWith('list:') && lists[savedSource.slice(5)]?.items?.length) {
+                const activeList = lists[savedSource.slice(5)];
+                index = Math.min(Math.max(savedIndex, 0), activeList.items.length - 1);
+                videoId = activeList.items[index];
+                source = savedSource;
+            } else if (queue.length > 0) {
+                videoId = queue[0];
+                source = 'queue';
                 index = 0;
+            } else if (listIds.length > 0) {
+                const lastListId = listIds.reverse().find(id => lists[id]?.items?.length);
+                const lastList = lists[lastListId];
+                if (lastList && lastList.items && lastList.items.length > 0) {
+                    videoId = lastList.items[0];
+                    source = `list:${lastListId}`;
+                    index = 0;
+                }
             }
-        }
 
-        if (!videoId) {
-            status.textContent = "No videos in queue or lists";
-            status.style.color = '#ff6b6b';
-            setTimeout(() => {
-                status.textContent = "";
-                status.style.color = '#4CAF50';
-            }, 2000);
-            return;
-        }
+            if (!videoId) {
+                status.textContent = "No videos in queue or lists";
+                status.style.color = '#ff6b6b';
+                setTimeout(() => {
+                    status.textContent = "";
+                    status.style.color = '#4CAF50';
+                }, 2000);
+                return;
+            }
 
-        // First check if current active tab is YouTube
-        const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        const isActiveYouTube = activeTab?.url?.includes('youtube.com');
+            // First check if current active tab is YouTube
+            const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+            const isActiveYouTube = isSupportedYouTubeUrl(activeTab?.url);
 
-        if (isActiveYouTube) {
-            // Use current YouTube tab
-            await chrome.tabs.sendMessage(activeTab.id, {
-                action: 'openPreview',
-                videoId: videoId,
-                source: source,
-                index: index
-            });
-        } else {
-            // Check for any other YouTube tab
-            const ytTabs = await chrome.tabs.query({ url: '*://*.youtube.com/*' });
-
-            if (ytTabs.length === 0) {
-                // No YouTube tab open - open YouTube with params to trigger PiP
-                chrome.tabs.create({
-                    url: `https://www.youtube.com/?ytPreviewAutoOpen=${videoId}&source=${encodeURIComponent(source)}&index=${index}`
-                });
-            } else {
-                // Send message to first YouTube tab and focus it
-                await chrome.tabs.sendMessage(ytTabs[0].id, {
+            if (isActiveYouTube) {
+                // Use current YouTube tab
+                const response = await chrome.tabs.sendMessage(activeTab.id, {
                     action: 'openPreview',
                     videoId: videoId,
                     source: source,
                     index: index
-                });
-                chrome.tabs.update(ytTabs[0].id, { active: true });
-            }
-        }
+                }, { frameId: 0 });
+                if (!response?.success) throw new Error('Preview could not be opened');
+            } else {
+                // Check for any other YouTube tab
+                const ytTabs = (await chrome.tabs.query({ url: 'https://www.youtube.com/*' }))
+                    .filter(tab => isSupportedYouTubeUrl(tab.url));
 
-        window.close();
+                if (ytTabs.length === 0) {
+                    // No YouTube tab open - open YouTube with params to trigger PiP
+                    await chrome.tabs.create({
+                        url: `https://www.youtube.com/?ytPreviewAutoOpen=${videoId}&source=${encodeURIComponent(source)}&index=${index}`
+                    });
+                } else {
+                    // Send message to first YouTube tab and focus it
+                    const response = await chrome.tabs.sendMessage(ytTabs[0].id, {
+                        action: 'openPreview',
+                        videoId: videoId,
+                        source: source,
+                        index: index
+                    }, { frameId: 0 });
+                    if (!response?.success) throw new Error('Preview could not be opened');
+                    try {
+                        await chrome.tabs.update(ytTabs[0].id, { active: true });
+                        if (ytTabs[0].windowId != null) {
+                            await chrome.windows.update(ytTabs[0].windowId, { focused: true });
+                        }
+                    } catch (error) {
+                        console.warn('[YouTube Preview] Preview opened but could not focus its tab:', error);
+                    }
+                }
+            }
+
+            window.close();
+        } catch (error) {
+            console.warn('[YouTube Preview] Could not open preview:', error);
+            status.textContent = 'Could not open Preview. Reload YouTube and try again.';
+            status.style.color = '#ff6b6b';
+        } finally {
+            openPreviewBtn.disabled = false;
+        }
     });
 
+    function isSupportedYouTubeUrl(value) {
+        try {
+            const url = new URL(value);
+            return url.protocol === 'https:' && url.hostname === 'www.youtube.com'
+                && !url.pathname.startsWith('/embed/');
+        } catch (_) {
+            return false;
+        }
+    }
+
     // Load saved settings
-    chrome.storage.local.get(['strategy', 'proxyUrl', 'defSize', 'defPos', 'btnPos', 'autoSkip', 'repeatMode', 'shuffleMode', 'restorePreviewPromptDisabled'], (result) => {
+    chrome.storage.local.get(['strategy', 'proxyUrl', 'defSize', 'defPos', 'btnPos', 'autoSkip', 'repeatMode', 'shuffleMode', 'clearQueueOnPiPClose', 'restorePreviewPromptDisabled'], (result) => {
         // Default to 'pip' if not set
         const strategy = result.strategy || 'pip';
 
@@ -127,6 +156,7 @@ document.addEventListener('DOMContentLoaded', () => {
         autoSkipCheckbox.checked = (result.autoSkip !== false);
         repeatCheckbox.checked = (result.repeatMode === true);
         shuffleCheckbox.checked = (result.shuffleMode === true);
+        clearQueueOnPiPCloseCheckbox.checked = (result.clearQueueOnPiPClose === true);
         restorePromptCheckbox.checked = (result.restorePreviewPromptDisabled !== true);
     });
 
@@ -152,6 +182,7 @@ document.addEventListener('DOMContentLoaded', () => {
     autoSkipCheckbox.addEventListener('change', triggerSave);
     repeatCheckbox.addEventListener('change', triggerSave);
     shuffleCheckbox.addEventListener('change', triggerSave);
+    clearQueueOnPiPCloseCheckbox.addEventListener('change', triggerSave);
     restorePromptCheckbox.addEventListener('change', triggerSave);
 
     let timeout;
@@ -175,6 +206,7 @@ document.addEventListener('DOMContentLoaded', () => {
             autoSkip: autoSkipCheckbox.checked,
             repeatMode: repeatCheckbox.checked,
             shuffleMode: shuffleCheckbox.checked,
+            clearQueueOnPiPClose: clearQueueOnPiPCloseCheckbox.checked,
             restorePreviewPromptDisabled: !restorePromptCheckbox.checked
         });
     }
