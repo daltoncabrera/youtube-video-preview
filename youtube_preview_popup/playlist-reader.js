@@ -3,6 +3,7 @@
     const validVideo = id => typeof id === 'string' && /^[\w-]{11}$/.test(id);
     const text = value => value?.simpleText || value?.content || value?.runs?.map(run => run.text).join('') || '';
     function jsonObject(source, start) {
+        if (start < 0 || source[start] !== '{') throw new Error('Could not read this playlist.');
         let depth = 0, quoted = false, escaped = false;
         for (let i = start; i < source.length; i++) {
             const char = source[i];
@@ -22,7 +23,14 @@
         const data = jsonObject(html, html.indexOf('{', assignment.index + assignment[0].length));
         if (!data.metadata?.playlistMetadataRenderer) throw new Error('This playlist is unavailable.');
         const contextMatch = /"INNERTUBE_CONTEXT"\s*:\s*/.exec(html);
-        const client = contextMatch ? jsonObject(html, html.indexOf('{', contextMatch.index + contextMatch[0].length)).client : null;
+        let client = null;
+        if (contextMatch) {
+            try {
+                client = jsonObject(html, html.indexOf('{', contextMatch.index + contextMatch[0].length)).client || null;
+            } catch (_) {
+                client = null;
+            }
+        }
         const apiKey = /"INNERTUBE_API_KEY"\s*:\s*"([^"\\]+)"/.exec(html)?.[1];
         const tabs = data.contents?.twoColumnBrowseResultsRenderer?.tabs || [];
         const tab = tabs.find(item => item.tabRenderer?.selected)?.tabRenderer || tabs[0]?.tabRenderer;
@@ -37,13 +45,22 @@
         for (const alert of data.alerts || []) {
             const message = text((alert.alertWithButtonRenderer || alert.alertRenderer)?.text);
             const hidden = message.match(/^\s*(\d[\d.,]*)\s+unavailable\s+videos?\s+(?:are|is)\s+hidden[.!]?\s*$/i)
-                || message.match(/^\s*Se\s+(?:ocultaron|han\s+ocultado)\s+(\d[\d.,]*)\s+v[ií]deos?\s+no\s+disponibles[.!]?\s*$/i);
+                || message.match(/^\s*Se\s+(?:ocult[oó]|ocultaron|han\s+ocultado)\s+(\d[\d.,]*)\s+v[ií]deos?\s+no\s+disponibles?[.!]?\s*$/i)
+                || message.match(/^\s*(\d[\d.,]*)\s+v[ií]deos?\s+indispon[ií]ve(?:l|is)\s+(?:est[aá]o|foram)\s+ocultos?[.!]?\s*$/i)
+                || message.match(/^\s*(\d[\d.,]*)\s+vid[eé]os?\s+indisponibles?\s+(?:sont|est)\s+masqu[eé]es?[.!]?\s*$/i);
             if (hidden && expectedVideos !== null) {
-                expectedVideos -= Number(hidden[1].replace(/\D/g, ''));
+                expectedVideos = Math.max(0, expectedVideos - Number(hidden[1].replace(/\D/g, '')));
                 break;
             }
         }
-        return { ...extractItems(tab?.content), title: data.metadata?.playlistMetadataRenderer?.title || '',
+        // A course can have a second continuation for the surrounding page.
+        // Only the continuation beside the video rows paginates the playlist.
+        const sections = tab?.content?.sectionListRenderer?.contents || [];
+        const rowsBySection = sections.map(section => section.itemSectionRenderer?.contents || []);
+        const playlistRows = rowsBySection.flat().find(item => item.playlistVideoListRenderer)?.playlistVideoListRenderer.contents
+            || rowsBySection.find(items => items.some(item => item.playlistVideoRenderer
+                || item.playlistPanelVideoRenderer || item.lockupViewModel?.contentType === 'LOCKUP_CONTENT_TYPE_VIDEO'));
+        return { ...extractItems(playlistRows || tab?.content), title: data.metadata?.playlistMetadataRenderer?.title || '',
             expectedVideos, apiKey, client: client && Object.fromEntries(['clientName', 'clientVersion', 'hl', 'gl', 'visitorData']
                 .filter(key => client[key] !== undefined).map(key => [key, client[key]])) };
     }

@@ -92,20 +92,27 @@
             box-shadow: 0 5px 15px rgba(62, 166, 255, 0.4);
         }
 
+        .btn:focus-visible,
+        .footer a:focus-visible {
+            outline: 2px solid #3ea6ff;
+            outline-offset: 3px;
+        }
+
         .footer {
             margin-top: 60px;
             font-size: 0.9em;
-            color: #555;
+            color: #9e9e9e;
         }
 
         .footer a {
-            color: #777;
+            color: #bdbdbd;
             text-decoration: none;
             margin: 0 10px;
         }
 
         .footer a:hover {
-            color: #aaa;
+            color: #fff;
+            text-decoration: underline;
         }
 
         /* Mobile Adjustment */
@@ -123,10 +130,10 @@
     <div id="player-container"></div>
 
     <!-- LANDING PAGE CONTAINER -->
-    <div id="landing-page">
+    <main id="landing-page">
         <div class="hero-icon">
             <!-- Simple Eye/Play Icon SVG -->
-            <svg viewBox="0 0 24 24">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
                 <path
                     d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zm0 13a5.5 5.5 0 1 1 0-11 5.5 5.5 0 0 1 0 11zm0-9a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z" />
                 <path d="M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z" fill="none" />
@@ -138,12 +145,12 @@
 
         <a href="https://github.com/daltoncabrera/youtube-video-preview" class="btn">View on GitHub</a>
 
-        <div class="footer">
+        <footer class="footer">
             <a href="privacy.html">Privacy Policy</a>
             &bull;
             <a href="https://github.com/daltoncabrera">Contact</a>
-        </div>
-    </div>
+        </footer>
+    </main>
 
     <script>
         function getQueryParam(param) {
@@ -167,6 +174,25 @@
             return /^https:\/\/([a-z0-9-]+\.)?youtube\.com$/i.test(origin);
         }
 
+        function getParentTargetOrigin() {
+            try {
+                const refOrigin = new URL(document.referrer).origin;
+                if (isAllowedYouTubeOrigin(refOrigin)) return refOrigin;
+            } catch (_) {
+                // A missing or opaque referrer is possible in standalone or PiP mode.
+            }
+            return '*';
+        }
+
+        function postToParent(payload) {
+            if (!window.parent || window.parent === window) return;
+            try {
+                window.parent.postMessage(payload, getParentTargetOrigin());
+            } catch (_) {
+                // Ignore if parent frame is no longer reachable.
+            }
+        }
+
         function executePlayerCommand(command) {
             if (!command) return;
             if (command.action === 'loadVideo' && !/^[A-Za-z0-9_-]{11}$/.test(command.videoId || '')) return;
@@ -182,15 +208,19 @@
                 return;
             }
 
-            if (command.action === 'pause') {
-                player.pauseVideo();
-            } else if (command.action === 'play') {
-                player.playVideo();
-            } else if (command.action === 'loadVideo'
-                && /^[A-Za-z0-9_-]{11}$/.test(command.videoId || '')) {
-                currentVideoId = command.videoId;
-                showPlayerTarget();
-                player.loadVideoById(command.videoId);
+            try {
+                if (command.action === 'pause') {
+                    player.pauseVideo();
+                } else if (command.action === 'play') {
+                    player.playVideo();
+                } else if (command.action === 'loadVideo'
+                    && /^[A-Za-z0-9_-]{11}$/.test(command.videoId || '')) {
+                    currentVideoId = command.videoId;
+                    showPlayerTarget();
+                    player.loadVideoById(command.videoId);
+                }
+            } catch (_) {
+                showPlayerError('This video could not be controlled. Open the video on YouTube or try again.');
             }
         }
 
@@ -198,6 +228,10 @@
         // is still loading, especially when navigating quickly through a list.
         window.addEventListener('message', function (event) {
             if (!isAllowedYouTubeOrigin(event.origin) || !event.data) return;
+            // In Document PiP the extension runs in the YouTube opener of the
+            // floating window. Embedded mode sends from the parent itself.
+            if (event.source && event.source !== window.parent
+                && event.source !== window.parent.opener) return;
             if (!['play', 'pause', 'loadVideo'].includes(event.data.action)) return;
             executePlayerCommand(event.data);
         });
@@ -257,25 +291,35 @@
                     currentVideoId = nextVideo || currentVideoId;
                     showPlayerTarget();
                     // Cueing does not start playback, unlike loadVideoById.
-                    player.cueVideoById(currentVideoId);
+                    try {
+                        player.cueVideoById(currentVideoId);
+                    } catch (_) {
+                        showPlayerError('This video could not be loaded.');
+                    }
                     return;
                 }
                 if (nextVideo) executePlayerCommand({ action: 'loadVideo', videoId: nextVideo });
                 if (playbackAction) executePlayerCommand({ action: playbackAction });
-                else if (!nextVideo) event.target.playVideo();
+                else if (!nextVideo) {
+                    try {
+                        event.target.playVideo();
+                    } catch (_) {
+                        // Autoplay can be rejected by browser policies.
+                    }
+                }
             }
 
             function onPlayerStateChange(event) {
-                // YT.PlayerState.ENDED = 0
-                if (event.data === YT.PlayerState.ENDED) {
+                const endedState = YT.PlayerState?.ENDED ?? 0;
+                const playingState = YT.PlayerState?.PLAYING ?? 1;
+                const pausedState = YT.PlayerState?.PAUSED ?? 2;
+                if (event.data === endedState) {
                     // Notify parent window that video has ended (for auto-play next)
-                    let parentOrigin = '*';
-                    try {
-                        parentOrigin = new URL(document.referrer).origin;
-                    } catch (_) {
-                        // A missing referrer is possible in standalone player mode.
-                    }
-                    window.parent.postMessage({ action: 'videoEnded' }, parentOrigin);
+                    postToParent({ action: 'videoEnded' });
+                } else if (event.data === playingState) {
+                    postToParent({ action: 'playbackState', state: 'playing' });
+                } else if (event.data === pausedState) {
+                    postToParent({ action: 'playbackState', state: 'paused' });
                 }
             }
 
@@ -299,13 +343,16 @@
                 if (!errorPanel) {
                     errorPanel = document.createElement('div');
                     errorPanel.id = 'player-error';
+                    errorPanel.setAttribute?.('role', 'alert');
                     errorPanel.style.height = '100%';
                     playerContainer.appendChild(errorPanel);
                 }
+                const activeId = pendingVideoId || currentVideoId;
+                const safeId = /^[A-Za-z0-9_-]{11}$/.test(activeId || '') ? encodeURIComponent(activeId) : '';
                 errorPanel.innerHTML = `
-                        <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:100%; color:#aaa; text-align:center;">
+                        <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:100%; color:#ccc; text-align:center; padding:16px; box-sizing:border-box;">
                             <p style="margin-bottom:20px;"></p>
-                            <a href="https://www.youtube.com/watch?v=${pendingVideoId || currentVideoId}" target="_blank" rel="noopener" class="btn" style="background:#cc0000; padding:10px 20px;">Open on YouTube</a>
+                            <a href="https://www.youtube.com/watch?v=${safeId}" target="_blank" rel="noopener noreferrer" class="btn" style="background:#cc0000; padding:10px 20px;">Open on YouTube</a>
                         </div>
                     `;
                 errorPanel.querySelector('p').textContent = message;

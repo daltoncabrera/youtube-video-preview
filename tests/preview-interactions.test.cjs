@@ -154,3 +154,16 @@ test('ordinary YouTube clicks are unaffected and cancelled gestures release the 
     h.fire('pointerdown', h.button('queue-append')); h.fire('blur');
     assert.equal(h.wrapper._previewPointerActive, false); assert.deepEqual(h.calls, []);
 });
+
+test('right-clicking or middle-clicking the preview button does not poison later YouTube clicks', async () => {
+    const h = await harness();
+    h.fire('pointerdown', h.button('queue-append'), 1, { button: 2 });
+    h.fire('pointerup', h.button('queue-append'), 1, { button: 2 });
+    assert.equal(h.fire('click', h.outside), false);
+    assert.equal(h.siteEvents(), 1);
+
+    h.fire('pointerdown', h.button('queue-append'), 1, { button: 0 });
+    h.fire('auxclick', h.button('queue-append'), 1, { button: 1 });
+    assert.equal(h.fire('click', h.outside), false);
+    assert.equal(h.siteEvents(), 2);
+});

@@ -55,7 +55,10 @@ if (window.location.pathname.startsWith('/embed/')) {
     };
     const restorePlayback = (video, state) => {
         if (video.muted !== state.muted) video.muted = state.muted;
-        if (video.playbackRate !== state.playbackRate) video.playbackRate = state.playbackRate;
+        if (Number.isFinite(state.playbackRate) && state.playbackRate > 0
+            && video.playbackRate !== state.playbackRate) {
+            video.playbackRate = state.playbackRate;
+        }
     };
 
     const restoreAdPlayback = () => {
@@ -206,9 +209,12 @@ if (window.location.pathname.startsWith('/embed/')) {
     const interval = setInterval(() => {
         if (stopped || suspended) return;
         if (autoSkipEnabled) {
-            const button = Array.from(document.querySelectorAll(skipSelectors)).find(button =>
-                !button.disabled && button.getAttribute('aria-disabled') !== 'true' && button.getClientRects().length
-            );
+            const button = Array.from(document.querySelectorAll(skipSelectors)).find(button => {
+                const style = window.getComputedStyle?.(button);
+                return !button.disabled && button.getAttribute('aria-disabled') !== 'true'
+                    && button.getClientRects().length
+                    && style?.visibility !== 'hidden' && style?.opacity !== '0';
+            });
             if (button) {
                 const video = document.querySelector('video');
                 const lastAttempt = lastSkipAttempt;
@@ -247,7 +253,8 @@ if (window.location.pathname.startsWith('/embed/')) {
     };
     if (typeof chrome !== 'undefined' && chrome.storage?.local) {
         chrome.storage.local.get(['autoSkip'], result => {
-            autoSkipEnabled = result.autoSkip !== false;
+            if (stopped) return;
+            autoSkipEnabled = result?.autoSkip !== false;
             updatePlayback();
         });
         chrome.storage.onChanged.addListener(handleSettingsChange);
@@ -276,17 +283,14 @@ if (window.location.pathname.startsWith('/embed/')) {
             updatePlayback();
         }
     });
-} else {
+} else if (window.top && window !== window.top) {
+    // Skip non-embed YouTube subframes (e.g. live chat) so preview UI only runs in the top frame.
+} else if (new URLSearchParams(window.location.search).has('preview_popup')) {
 
     // --- Zen Mode Logic (Popup Window) ---
-    // We check for the special flag to strip down the UI
-    const urlParams = new URLSearchParams(window.location.search);
-    if (urlParams.has('preview_popup')) {
-
-
-        // Inject Styles to hide clutter and maximize player
-        const style = document.createElement('style');
-        style.textContent = `
+    // Strip down the UI and stop before registering thumbnail observers or playback listeners.
+    const style = document.createElement('style');
+    style.textContent = `
         /* Hide everything except the player */
         ytd-masthead, #secondary, #below, #comments, #chat, #merch-shelf, ytd-watch-metadata, #related, #header, #masthead-container, tp-yt-app-drawer, ytd-mini-guide-renderer { display: none !important; }
         
@@ -304,26 +308,23 @@ if (window.location.pathname.startsWith('/embed/')) {
         ::-webkit-scrollbar { display: none; }
     `;
 
-        // waiting for body or head to be available
-        const injectStyles = () => {
-            if (document.head || document.documentElement) {
-                (document.head || document.documentElement).appendChild(style);
-            } else {
-                requestAnimationFrame(injectStyles);
-            }
-        };
-        injectStyles();
-
-        // We don't throw Error here to allow video player scripts to run, 
-        // but we can stop our own extension logic from running twice.
-    }
+    const injectStyles = () => {
+        if (document.head || document.documentElement) {
+            (document.head || document.documentElement).appendChild(style);
+        } else {
+            requestAnimationFrame(injectStyles);
+        }
+    };
+    injectStyles();
+} else {
 
     // --- YouTube Preview Popup Content Script ---
 
     const PREVIEW_BTN_CLASS = "yt-preview-button";
     const PREVIEW_WRAPPER_CLASS = "yt-preview-wrapper";
-    const PREVIEW_VIDEO_LINK_SELECTOR = 'a[href*="/watch?v="], a[href*="/shorts/"], a[href*="/playlist?list="]';
+    const PREVIEW_VIDEO_LINK_SELECTOR = 'a[href*="/watch?v="], a[href*="/shorts/"], a[href*="/live/"], a[href*="/playlist?list="]';
     const Z_INDEX_POPUP = 2147483647;
+    const VALID_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
     const previewWrappersByHost = new WeakMap();
 
     function hasValidExtensionContext() {
@@ -361,31 +362,68 @@ if (window.location.pathname.startsWith('/embed/')) {
             .replaceAll("'", '&#039;');
     }
 
+    function attachDialogLightDismissFallback(dialogEl) {
+        if (!dialogEl || ('closedBy' in (dialogEl.ownerDocument?.defaultView?.HTMLDialogElement?.prototype || {}))) {
+            return;
+        }
+        const outside = (event) => {
+            const rect = dialogEl.getBoundingClientRect();
+            return event.clientX < rect.left || event.clientX > rect.right
+                || event.clientY < rect.top || event.clientY > rect.bottom;
+        };
+        let pressedOutside = false;
+        dialogEl.addEventListener('pointerdown', (event) => {
+            pressedOutside = outside(event);
+        });
+        dialogEl.addEventListener('pointerup', (event) => {
+            if (pressedOutside && outside(event) && dialogEl.open) {
+                dialogEl.close('');
+            }
+            pressedOutside = false;
+        });
+    }
+
     function showHtmlDialog(targetDocument, options = {}) {
         return new Promise((resolve) => {
             const doc = targetDocument || document;
-            const backdrop = doc.createElement('div');
-            backdrop.style.cssText = `
-                position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;
-                padding:18px;background:rgba(0,0,0,.68);backdrop-filter:blur(4px);
-            `;
+            const titleId = 'yt-preview-dialog-title-' + Math.random().toString(36).slice(2, 9);
+            const dialog = doc.createElement('dialog');
+            const useNativeModal = typeof dialog.showModal === 'function';
+            let container = dialog;
 
-            const dialog = doc.createElement('div');
-            dialog.setAttribute('role', 'dialog');
-            dialog.setAttribute('aria-modal', 'true');
-            dialog.style.cssText = `
+            if (useNativeModal) {
+                dialog.className = 'yt-preview-modal';
+                dialog.setAttribute('closedby', 'any');
+                dialog.setAttribute('aria-labelledby', titleId);
+            } else {
+                container = doc.createElement('div');
+                container.style.cssText = `
+                    position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;
+                    padding:18px;background:rgba(0,0,0,.68);backdrop-filter:blur(4px);
+                `;
+            }
+
+            const surface = doc.createElement('form');
+            surface.method = 'dialog';
+            if (!useNativeModal) {
+                surface.setAttribute('role', 'dialog');
+                surface.setAttribute('aria-modal', 'true');
+                surface.setAttribute('aria-labelledby', titleId);
+            }
+            surface.style.cssText = `
                 width:min(320px,100%);padding:18px;background:#1b1b1f;color:#f4f4f5;
                 border:1px solid rgba(255,255,255,.11);border-radius:14px;
                 box-shadow:0 18px 50px rgba(0,0,0,.55);font-family:Arial,sans-serif;
             `;
 
-            const title = doc.createElement('div');
+            const title = doc.createElement('h2');
+            title.id = titleId;
             title.textContent = options.title || 'Confirm action';
-            title.style.cssText = 'font-size:14px;font-weight:700;margin-bottom:7px;';
+            title.style.cssText = 'margin:0 0 7px;font-size:14px;font-weight:700;';
 
-            const message = doc.createElement('div');
+            const message = doc.createElement('p');
             message.textContent = options.message || '';
-            message.style.cssText = 'font-size:12px;line-height:1.45;color:#aaaab0;margin-bottom:16px;';
+            message.style.cssText = 'margin:0 0 16px;font-size:12px;line-height:1.45;color:#aaaab0;';
 
             let input = null;
             if (options.input) {
@@ -393,18 +431,30 @@ if (window.location.pathname.startsWith('/embed/')) {
                 input.type = 'text';
                 input.value = options.defaultValue || '';
                 input.placeholder = options.placeholder || '';
+                input.setAttribute('aria-label', options.placeholder || options.title || 'Input');
                 input.style.cssText = `
                     width:100%;height:36px;margin:-4px 0 16px;padding:0 10px;color:#fff;
                     background:#101012;border:1px solid rgba(255,255,255,.14);
-                    border-radius:8px;outline:none;box-sizing:border-box;
+                    border-radius:8px;box-sizing:border-box;
                 `;
+                input.addEventListener('keydown', (event) => {
+                    if (event.key === 'Enter') {
+                        event.preventDefault();
+                        if (event.isComposing || event.keyCode === 229) return;
+                        closeWith('confirm');
+                    }
+                });
             }
 
             const actions = doc.createElement('div');
             actions.style.cssText = 'display:flex;justify-content:flex-end;gap:8px;';
             const cancelButton = doc.createElement('button');
+            cancelButton.type = 'button';
+            cancelButton.value = 'cancel';
             cancelButton.textContent = options.cancelLabel || 'Cancel';
             const confirmButton = doc.createElement('button');
+            confirmButton.type = 'submit';
+            confirmButton.value = 'confirm';
             confirmButton.textContent = options.confirmLabel || 'Confirm';
 
             [cancelButton, confirmButton].forEach(button => {
@@ -418,33 +468,60 @@ if (window.location.pathname.startsWith('/embed/')) {
             confirmButton.style.background = options.danger ? '#b3262d' : '#e8e8eb';
             confirmButton.style.color = options.danger ? '#fff' : '#111';
 
-            const finish = (confirmed) => {
-                doc.removeEventListener('keydown', handleKeydown, true);
-                backdrop.remove();
+            // Destructive confirmations focus the safe Cancel action; prompts focus the input.
+            const initialFocusTarget = input || (options.danger ? cancelButton : confirmButton);
+            initialFocusTarget.autofocus = true;
+
+            let settled = false;
+            const settle = (confirmed) => {
+                if (settled) return;
+                settled = true;
+                if (!useNativeModal) doc.removeEventListener('keydown', handleFallbackKeydown, true);
+                container.remove();
                 resolve(options.input ? (confirmed ? input.value.trim() : null) : confirmed);
             };
-            const handleKeydown = (event) => {
-                if (event.key === 'Escape') finish(false);
-                if (event.key === 'Enter') {
+            const closeWith = (value) => {
+                if (useNativeModal && dialog.open) {
+                    dialog.close(value);
+                } else {
+                    settle(value === 'confirm');
+                }
+            };
+            const handleFallbackKeydown = (event) => {
+                if (event.key === 'Escape') {
                     event.preventDefault();
-                    finish(true);
+                    settle(false);
                 }
             };
 
-            cancelButton.addEventListener('click', () => finish(false));
-            confirmButton.addEventListener('click', () => finish(true));
-            backdrop.addEventListener('click', (event) => {
-                if (event.target === backdrop) finish(false);
+            cancelButton.addEventListener('click', () => closeWith('cancel'));
+            surface.addEventListener('submit', (event) => {
+                event.preventDefault();
+                closeWith('confirm');
             });
-            doc.addEventListener('keydown', handleKeydown, true);
 
-            dialog.append(title, message);
-            if (input) dialog.appendChild(input);
+            if (useNativeModal) {
+                dialog.addEventListener('close', () => {
+                    const value = dialog.returnValue;
+                    dialog.returnValue = '';
+                    settle(value === 'confirm');
+                });
+                attachDialogLightDismissFallback(dialog);
+            } else {
+                container.addEventListener('click', (event) => {
+                    if (event.target === container) settle(false);
+                });
+                doc.addEventListener('keydown', handleFallbackKeydown, true);
+            }
+
+            surface.append(title, message);
+            if (input) surface.appendChild(input);
             actions.append(cancelButton, confirmButton);
-            dialog.appendChild(actions);
-            backdrop.appendChild(dialog);
-            (doc.body || doc.documentElement).appendChild(backdrop);
-            (input || confirmButton).focus();
+            surface.appendChild(actions);
+            container.appendChild(surface);
+            (doc.body || doc.documentElement).appendChild(container);
+            if (useNativeModal) dialog.showModal();
+            initialFocusTarget.focus();
             if (input) input.select();
         });
     }
@@ -459,44 +536,80 @@ if (window.location.pathname.startsWith('/embed/')) {
 
     function showRestorePreviewDialog(doc) {
         return new Promise((resolve) => {
-            const backdrop = doc.createElement('div');
-            backdrop.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;padding:18px;background:rgba(0,0,0,.68);backdrop-filter:blur(4px);';
-            const dialog = doc.createElement('div');
-            dialog.setAttribute('role', 'dialog');
-            dialog.setAttribute('aria-modal', 'true');
-            dialog.style.cssText = 'width:min(350px,100%);padding:18px;background:#1b1b1f;color:#f4f4f5;border:1px solid rgba(255,255,255,.11);border-radius:14px;box-shadow:0 18px 50px rgba(0,0,0,.55);font-family:Arial,sans-serif;';
-            dialog.innerHTML = `
-                <div style="font-size:14px;font-weight:700;margin-bottom:7px;">Restore Preview?</div>
-                <div style="font-size:12px;line-height:1.45;color:#aaaab0;margin-bottom:16px;">The page was reloaded while Preview was open.</div>
+            const titleId = 'yt-preview-restore-title';
+            const dialog = doc.createElement('dialog');
+            const useNativeModal = typeof dialog.showModal === 'function';
+            let container = dialog;
+
+            if (useNativeModal) {
+                dialog.className = 'yt-preview-modal';
+                dialog.setAttribute('closedby', 'any');
+                dialog.setAttribute('aria-labelledby', titleId);
+            } else {
+                container = doc.createElement('div');
+                container.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;padding:18px;background:rgba(0,0,0,.68);backdrop-filter:blur(4px);';
+            }
+
+            const surface = doc.createElement('div');
+            if (!useNativeModal) {
+                surface.setAttribute('role', 'dialog');
+                surface.setAttribute('aria-modal', 'true');
+                surface.setAttribute('aria-labelledby', titleId);
+            }
+            surface.style.cssText = 'width:min(350px,100%);padding:18px;background:#1b1b1f;color:#f4f4f5;border:1px solid rgba(255,255,255,.11);border-radius:14px;box-shadow:0 18px 50px rgba(0,0,0,.55);font-family:Arial,sans-serif;';
+            surface.innerHTML = `
+                <h2 id="${titleId}" style="margin:0 0 7px;font-size:14px;font-weight:700;">Restore Preview?</h2>
+                <p style="margin:0 0 16px;font-size:12px;line-height:1.45;color:#aaaab0;">The page was reloaded while Preview was open.</p>
                 <div style="display:flex;flex-direction:column;gap:8px;">
-                    <button data-choice="restore">Restore Preview</button>
-                    <button data-choice="never">No, don’t ask again</button>
-                    <button data-choice="cancel">Cancel</button>
+                    <button type="button" data-choice="restore">Restore Preview</button>
+                    <button type="button" data-choice="never">No, don’t ask again</button>
+                    <button type="button" data-choice="cancel">Cancel</button>
                 </div>`;
 
-            const buttons = dialog.querySelectorAll('button');
+            const buttons = surface.querySelectorAll('button');
             buttons.forEach((button) => {
                 button.style.cssText = 'width:100%;min-height:36px;padding:0 12px;border:1px solid rgba(255,255,255,.1);border-radius:8px;background:rgba(255,255,255,.06);color:#ddd;cursor:pointer;font-weight:600;';
             });
-            const restoreButton = dialog.querySelector('[data-choice="restore"]');
+            const restoreButton = surface.querySelector('[data-choice="restore"]');
             restoreButton.style.background = '#e8e8eb';
             restoreButton.style.color = '#111';
+            restoreButton.autofocus = true;
 
+            let settled = false;
+            const settle = (choice) => {
+                if (settled) return;
+                settled = true;
+                if (!useNativeModal) doc.removeEventListener('keydown', handleKeydown, true);
+                container.remove();
+                resolve(choice || 'cancel');
+            };
             const finish = (choice) => {
-                doc.removeEventListener('keydown', handleKeydown, true);
-                backdrop.remove();
-                resolve(choice);
+                if (useNativeModal && dialog.open) {
+                    dialog.close(choice);
+                } else {
+                    settle(choice);
+                }
             };
             const handleKeydown = (event) => {
-                if (event.key === 'Escape') finish('cancel');
+                if (event.key === 'Escape') settle('cancel');
             };
             buttons.forEach(button => button.addEventListener('click', () => finish(button.dataset.choice)));
-            backdrop.addEventListener('click', (event) => {
-                if (event.target === backdrop) finish('cancel');
-            });
-            doc.addEventListener('keydown', handleKeydown, true);
-            backdrop.appendChild(dialog);
-            (doc.body || doc.documentElement).appendChild(backdrop);
+            if (useNativeModal) {
+                dialog.addEventListener('close', () => {
+                    const value = dialog.returnValue;
+                    dialog.returnValue = '';
+                    settle(value || 'cancel');
+                });
+                attachDialogLightDismissFallback(dialog);
+            } else {
+                container.addEventListener('click', (event) => {
+                    if (event.target === container) settle('cancel');
+                });
+                doc.addEventListener('keydown', handleKeydown, true);
+            }
+            container.appendChild(surface);
+            (doc.body || doc.documentElement).appendChild(container);
+            if (useNativeModal) dialog.showModal();
             restoreButton.focus();
         });
     }
@@ -556,16 +669,27 @@ if (window.location.pathname.startsWith('/embed/')) {
             }
         },
 
+        isValidVideoId(videoId) {
+            return typeof videoId === 'string' && /^[A-Za-z0-9_-]{11}$/.test(videoId);
+        },
+
         // Initialize lists and titles from storage
         async loadLists() {
-            if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+            if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local && hasValidExtensionContext()) {
                 return new Promise((resolve) => {
-                    chrome.storage.local.get(YTPreviewStore.keys, (result) => {
-                        this.applyStoredState(result || {});
+                    try {
+                        chrome.storage.local.get(YTPreviewStore.keys, (result) => {
+                            this.applyStoredState(result || {});
+                            resolve();
+                        });
+                    } catch (error) {
+                        console.warn('[State] Could not load stored state:', error);
+                        this.applyStoredState({});
                         resolve();
-                    });
+                    }
                 });
             }
+            this.applyStoredState({});
         },
 
         normalizePlayback() {
@@ -690,8 +814,23 @@ if (window.location.pathname.startsWith('/embed/')) {
 
         // Save video title
         async saveVideoTitle(videoId, title) {
+            if (!this.isValidVideoId(videoId) || typeof title !== 'string' || !title) return;
+            if (this.videoTitles[videoId] === title) return;
             this.videoTitles[videoId] = title;
             await this.savePlayback();
+        },
+
+        // Save multiple video titles in a single write
+        async saveVideoTitles(entries) {
+            if (!entries || typeof entries !== 'object') return;
+            let changed = false;
+            for (const [videoId, title] of Object.entries(entries)) {
+                if (this.isValidVideoId(videoId) && typeof title === 'string' && title && this.videoTitles[videoId] !== title) {
+                    this.videoTitles[videoId] = title;
+                    changed = true;
+                }
+            }
+            if (changed) await this.savePlayback();
         },
 
         // Get video title
@@ -705,6 +844,26 @@ if (window.location.pathname.startsWith('/embed/')) {
             this.lists[id] = { name, items: [] };
             await this.saveLists();
             return id;
+        },
+
+        // Create a new list pre-populated with videos and titles in a single atomic write
+        async createListWithVideos(name, videos = []) {
+            const id = 'list_' + crypto.randomUUID();
+            const items = [];
+            const seen = new Set();
+            for (const video of videos) {
+                if (this.isValidVideoId(video?.videoId) && !seen.has(video.videoId)) {
+                    seen.add(video.videoId);
+                    items.push(video.videoId);
+                }
+                if (this.isValidVideoId(video?.videoId) && typeof video.title === 'string' && video.title) {
+                    this.videoTitles[video.videoId] = video.title;
+                }
+            }
+            this.lists[id] = { name, items };
+            await this.saveLists();
+            this.notifyChange();
+            return { id, added: items.length };
         },
 
         // Rename a list
@@ -780,6 +939,7 @@ if (window.location.pathname.startsWith('/embed/')) {
         },
 
         queueInsert(videoId) {
+            if (!this.isValidVideoId(videoId)) return;
             this.useQueue();
             const currentId = this.currentVideoId;
             // Inserting the playing video "next" must not move its playhead.
@@ -815,6 +975,7 @@ if (window.location.pathname.startsWith('/embed/')) {
             const seen = new Set(this.queue);
             let added = 0;
             for (const video of videos) {
+                if (!this.isValidVideoId(video?.videoId)) continue;
                 if (!seen.has(video.videoId)) { seen.add(video.videoId); this.queue.push(video.videoId); added++; }
                 if (video.title) this.videoTitles[video.videoId] = video.title;
             }
@@ -824,6 +985,7 @@ if (window.location.pathname.startsWith('/embed/')) {
         },
 
         queueAppend(videoId) {
+            if (!this.isValidVideoId(videoId)) return;
             this.useQueue();
             const currentId = this.currentVideoId;
             // Remove duplicate if exists
@@ -846,9 +1008,21 @@ if (window.location.pathname.startsWith('/embed/')) {
             this.commitPlayback();
         },
 
+        clearQueue() {
+            if (!this.queue.length) return false;
+            this.queue = [];
+            if (this.activeSource === 'queue') {
+                this.currentIndex = -1;
+                this.currentVideoId = null;
+            }
+            this.commitPlayback();
+            return true;
+        },
+
         // List insert: insert after current in specified list
         // Does NOT change active source - just adds to the list
         async listInsert(listId, videoId) {
+            if (!this.isValidVideoId(videoId)) return;
             if (!this.lists[listId]) {
                 console.warn('[List] List not found:', listId);
                 return;
@@ -888,6 +1062,7 @@ if (window.location.pathname.startsWith('/embed/')) {
         // List append: add to end of specified list
         // Does NOT change active source - just adds to the list
         async listAppend(listId, videoId) {
+            if (!this.isValidVideoId(videoId)) return;
             if (!this.lists[listId]) {
                 console.warn('[List] List not found:', listId);
                 return;
@@ -913,6 +1088,32 @@ if (window.location.pathname.startsWith('/embed/')) {
             console.log('[List] Append:', videoId, 'to list:', listId, 'Items:', this.lists[listId].items);
             if (this.activeSource === `list:${listId}`) this.commitPlayback();
             else this.notifyChange();
+        },
+
+        // Append many videos to a list in a single atomic write
+        async listAppendMany(listId, videos = []) {
+            if (!this.lists[listId]) {
+                console.warn('[List] List not found:', listId);
+                return 0;
+            }
+            const items = this.lists[listId].items;
+            const seen = new Set(items);
+            let added = 0;
+            for (const video of videos) {
+                if (!this.isValidVideoId(video?.videoId)) continue;
+                if (!seen.has(video.videoId)) {
+                    seen.add(video.videoId);
+                    items.push(video.videoId);
+                    added++;
+                }
+                if (video.title) this.videoTitles[video.videoId] = video.title;
+            }
+            if (this.activeSource === `list:${listId}`) {
+                this.normalizePlayback();
+            }
+            await this.saveLists();
+            this.notifyChange();
+            return added;
         },
 
         // Navigation (respects repeatMode and shuffleMode from outer scope)
@@ -1085,21 +1286,33 @@ if (window.location.pathname.startsWith('/embed/')) {
     let pipRestoreUnloadHandler = null;
 
     function loadSettings() {
-        if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-            chrome.storage.local.get(['strategy', 'proxyUrl', 'defSize', 'defPos', 'btnPos', 'repeatMode', 'shuffleMode'], (result) => {
-                if (result.strategy) currentStrategy = result.strategy;
-                if (result.proxyUrl) iframeProxyUrl = result.proxyUrl;
-                if (result.defSize) defSize = result.defSize;
-                if (result.defPos) defPos = result.defPos;
-                if (result.btnPos) btnPos = result.btnPos;
-                repeatMode = result.repeatMode === true;
-                shuffleMode = result.shuffleMode === true;
-            });
-        } else {
-            console.warn("[Warning] chrome.storage.local not available. Using default settings.");
-        }
+        return new Promise((resolve) => {
+            if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local && hasValidExtensionContext()) {
+                try {
+                    chrome.storage.local.get(['strategy', 'proxyUrl', 'defSize', 'defPos', 'btnPos', 'repeatMode', 'shuffleMode'], (result = {}) => {
+                        if (result.strategy) currentStrategy = result.strategy;
+                        if (result.proxyUrl) iframeProxyUrl = result.proxyUrl;
+                        if (result.defSize) defSize = result.defSize;
+                        if (result.defPos) defPos = result.defPos;
+                        if (result.btnPos && result.btnPos !== btnPos) {
+                            btnPos = result.btnPos;
+                            updateAllButtonPositions();
+                        }
+                        repeatMode = result.repeatMode === true;
+                        shuffleMode = result.shuffleMode === true;
+                        resolve();
+                    });
+                } catch (error) {
+                    console.warn('[Settings] Could not load settings:', error);
+                    resolve();
+                }
+            } else {
+                console.warn("[Warning] chrome.storage.local not available. Using default settings.");
+                resolve();
+            }
+        });
     }
-    loadSettings();
+    const settingsReady = loadSettings();
 
     async function offerPiPRestore() {
         try {
@@ -1151,8 +1364,14 @@ if (window.location.pathname.startsWith('/embed/')) {
                     btnPos = changes.btnPos.newValue;
                     updateAllButtonPositions();
                 }
-                if (changes.repeatMode !== undefined) repeatMode = changes.repeatMode.newValue;
-                if (changes.shuffleMode !== undefined) shuffleMode = changes.shuffleMode.newValue;
+                if (changes.repeatMode !== undefined) {
+                    repeatMode = changes.repeatMode.newValue === true;
+                    PlaybackState.notifyChange();
+                }
+                if (changes.shuffleMode !== undefined) {
+                    shuffleMode = changes.shuffleMode.newValue === true;
+                    PlaybackState.notifyChange();
+                }
                 if (YTPreviewStore.keys.some(key => changes[key])) {
                     PlaybackState.refreshStoredState();
                 }
@@ -1175,18 +1394,21 @@ if (window.location.pathname.startsWith('/embed/')) {
     }
 
     function updateAllButtonPositions() {
+        const positionClasses = ['top-left', 'top-right', 'center', 'bottom-left', 'bottom-right'];
         // Update wrapper-based buttons
         const wrappers = document.querySelectorAll(`.${PREVIEW_WRAPPER_CLASS}`);
         wrappers.forEach(wrapper => {
-            wrapper.classList.remove('top-left', 'top-right', 'bottom-left', 'bottom-right');
+            wrapper.classList.remove(...positionClasses);
             wrapper.classList.add(btnPos);
-            adjustWrapperPosition(wrapper, wrapper.parentElement);
+            if (!wrapper.classList.contains('floating')) {
+                adjustWrapperPosition(wrapper, wrapper.parentElement);
+            }
         });
 
         // Legacy: update old-style buttons
         const buttons = document.querySelectorAll(`.${PREVIEW_BTN_CLASS}`);
         buttons.forEach(btn => {
-            btn.classList.remove('top-left', 'top-right', 'bottom-left', 'bottom-right');
+            btn.classList.remove(...positionClasses);
             btn.classList.add(btnPos);
             adjustButtonPosition(btn, btn.parentElement);
         });
@@ -1203,11 +1425,23 @@ if (window.location.pathname.startsWith('/embed/')) {
         }, 250);
     };
 
+    const isExtensionNode = (node) => node?.nodeType === 1 && (
+        node.classList?.contains(PREVIEW_WRAPPER_CLASS)
+        || node.classList?.contains('yt-preview-toast')
+        || node.classList?.contains('yt-preview-embed-overlay')
+        || node.classList?.contains('yt-preview-import-btns')
+        || node.classList?.contains('yt-preview-modal')
+        || node.classList?.contains('embed-item-options-menu')
+    );
+
     const observer = new MutationObserver((mutations) => {
-        // Determine if relevant nodes were added/removed
+        // Determine if relevant non-extension nodes were added/removed
         let shouldProcess = false;
         for (const mutation of mutations) {
-            if (mutation.type === 'childList') {
+            if (mutation.type !== 'childList') continue;
+            const hasRelevantNode = [...mutation.addedNodes, ...mutation.removedNodes]
+                .some(node => node.nodeType === 1 && !isExtensionNode(node));
+            if (hasRelevantNode) {
                 shouldProcess = true;
                 break;
             }
@@ -1220,6 +1454,13 @@ if (window.location.pathname.startsWith('/embed/')) {
     observer.observe(document.body, {
         childList: true,
         subtree: true
+    });
+
+    window.addEventListener('resize', () => restoreFloatingPreviewControls());
+    window.addEventListener('yt-navigate-finish', () => {
+        restoreFloatingPreviewControls();
+        scheduleThumbnailScan();
+        injectPlaylistPanelButtons();
     });
 
     function restoreFloatingPreviewControls(exceptHost = null) {
@@ -1270,19 +1511,38 @@ if (window.location.pathname.startsWith('/embed/')) {
         }
     }, true); // Capture phase
 
+    // YouTube hides decorative thumbnails from assistive technology. Place
+    // the control after the accessible title in those cards' tab order.
+    function accessibleCardTitle(thumbnail) {
+        const card = thumbnail.closest('yt-lockup-view-model');
+        if (!card || card.closest('[aria-hidden="true"]')) return null;
+        const title = card.querySelector('h3 a[href]');
+        return title && !title.closest('[aria-hidden="true"]') ? title : null;
+    }
+
+    document.body.addEventListener('focusin', event => {
+        const title = event.target.closest?.('h3 a[href]');
+        const thumbnail = title?.closest('yt-lockup-view-model')?.querySelector('yt-thumbnail-view-model');
+        if (thumbnail && title === accessibleCardTitle(thumbnail)) {
+            createPreviewButton(thumbnail, title.getAttribute('href'));
+        }
+    });
+
     // Periodic cleanup/check
     setInterval(processThumbnails, 5000);
 
     // Check for playlist panel on watch pages
     setInterval(injectPlaylistPanelButtons, 4000);
 
+    let thumbnailBatchId = 0;
+
     function processThumbnails() {
+        if (!PlaybackState.persistedState) return;
         const links = document.querySelectorAll(PREVIEW_VIDEO_LINK_SELECTOR);
+        const candidates = [];
+        const seenTargets = new Set();
 
         links.forEach((anchor) => {
-            // Obsolete checks removed to ensure we update recycled DOM elements
-            // if (anchor.querySelector(`.${PREVIEW_BTN_CLASS}`) ... ) return;
-
             const hasImg = anchor.querySelector('img') || anchor.querySelector('yt-image');
             // Shorts renderers are different, sometimes ytd-rich-grid-slim-media or ytd-reel-item-renderer
             const parentThumbnail = anchor.closest('ytd-thumbnail')
@@ -1295,23 +1555,50 @@ if (window.location.pathname.startsWith('/embed/')) {
 
             if (!hasImg && !parentThumbnail) return;
 
-            let target = parentThumbnail;
-            if (!target) target = anchor;
+            const target = parentThumbnail || anchor;
+            if (seenTargets.has(target)) return;
+            if (target.closest('[aria-hidden="true"]') && !accessibleCardTitle(target)) return;
+            seenTargets.add(target);
 
-            if (target.closest('[aria-hidden="true"]')) return;
-
-            // Always attempt to create/update button
-            createPreviewButton(target, anchor.getAttribute("href"));
+            candidates.push([target, anchor.getAttribute("href")]);
         });
+
+        const BATCH_SIZE = 24;
+        if (candidates.length <= BATCH_SIZE) {
+            for (const [target, href] of candidates) createPreviewButton(target, href);
+            return;
+        }
+
+        const currentBatch = ++thumbnailBatchId;
+        let offset = 0;
+        const processBatch = () => {
+            if (currentBatch !== thumbnailBatchId) return;
+            const end = Math.min(offset + BATCH_SIZE, candidates.length);
+            for (let i = offset; i < end; i++) {
+                const [target, href] = candidates[i];
+                if (target.isConnected) createPreviewButton(target, href);
+            }
+            offset = end;
+            if (offset < candidates.length) {
+                requestAnimationFrame(processBatch);
+            }
+        };
+        requestAnimationFrame(processBatch);
     }
 
     function getPreviewTarget(host, fallbackUrl) {
         const anchor = host.matches(PREVIEW_VIDEO_LINK_SELECTOR) ? host
             : host.closest(PREVIEW_VIDEO_LINK_SELECTOR) || host.querySelector(PREVIEW_VIDEO_LINK_SELECTOR);
-        const url = new URL(anchor?.getAttribute('href') || fallbackUrl, 'https://www.youtube.com');
-        const id = extractVideoId(url.href);
-        return { url: url.href, videoId: /^[\w-]{11}$/.test(id || '') ? id : '',
-            playlistId: url.searchParams.get('list') || '' };
+        const rawUrl = anchor?.getAttribute('href') || fallbackUrl;
+        if (!rawUrl) return { url: '', videoId: '', playlistId: '' };
+        try {
+            const url = new URL(rawUrl, 'https://www.youtube.com');
+            const id = extractVideoId(url.href);
+            return { url: url.href, videoId: /^[\w-]{11}$/.test(id || '') ? id : '',
+                playlistId: url.searchParams.get('list') || '' };
+        } catch (_) {
+            return { url: '', videoId: '', playlistId: '' };
+        }
     }
 
     // --- Button Injection (with Dropdown) ---
@@ -1340,6 +1627,9 @@ if (window.location.pathname.startsWith('/embed/')) {
             'ytd-thumbnail, yt-thumbnail-view-model, #thumbnail, '
             + 'a.yt-lockup-view-model__content-image'
         ) || targetContainer;
+        const hiddenThumbnail = buttonHost.closest('[aria-hidden="true"]');
+        const titleAnchor = hiddenThumbnail && accessibleCardTitle(buttonHost);
+        if (hiddenThumbnail && !titleAnchor) return;
         const target = getPreviewTarget(buttonHost, videoUrl);
         const videoId = target.videoId;
         if (!videoId && !target.playlistId) return;
@@ -1350,21 +1640,31 @@ if (window.location.pathname.startsWith('/embed/')) {
             ? Array.from(card.querySelectorAll(`.${PREVIEW_WRAPPER_CLASS}`))
             : [];
         let wrapper = previewWrappersByHost.get(buttonHost)
-            || buttonHost.querySelector(`:scope > .${PREVIEW_WRAPPER_CLASS}`)
-            || wrappersInCard[0];
+            || wrappersInCard.find(candidate => candidate._previewHost === buttonHost);
+        wrappersInCard.forEach(candidate => {
+            if (candidate !== wrapper) candidate.remove();
+        });
 
         if (wrapper) {
-            wrappersInCard.forEach(candidate => {
-                if (candidate !== wrapper) candidate.remove();
-            });
-            previewWrappersByHost.set(buttonHost, wrapper);
+            // Keep the existing pointer handlers when YouTube replaces just
+            // the title. Reattach its control in the new title's tab order.
+            if (titleAnchor && !wrapper.classList.contains('floating')
+                && titleAnchor.nextElementSibling !== wrapper) titleAnchor.after(wrapper);
+            else if (!wrapper.isConnected) buttonHost.appendChild(wrapper);
             // Use the primary thumbnail link, not a secondary playlist link.
             if (wrapper.dataset.previewUrl !== target.url) {
+                const previousPlaylistId = wrapper.dataset.playlistId || '';
                 wrapper.dataset.previewUrl = target.url;
                 wrapper.dataset.playlistId = target.playlistId;
                 wrapper.dataset.videoId = videoId;
                 wrapper.dataset.videoTitle = videoId ? extractVideoTitle(container) || '' : '';
-                refreshAllDropdowns();
+                if (previousPlaylistId !== target.playlistId && !wrapper._previewPointerActive) {
+                    const existingDropdown = wrapper.querySelector('.yt-preview-dropdown');
+                    if (existingDropdown) {
+                        existingDropdown.innerHTML = buildDropdownHTML(target.playlistId);
+                        setupDropdownEvents(wrapper, existingDropdown);
+                    }
+                }
             }
             if (buttonHost.matches(':hover') && wrapper._floatAboveYouTube) {
                 wrapper._floatAboveYouTube();
@@ -1438,13 +1738,19 @@ if (window.location.pathname.startsWith('/embed/')) {
             if (!wrapper.contains(event.relatedTarget)) dropdown.style.removeProperty('display');
         });
 
-        buttonHost.appendChild(wrapper);
+        const mountWrapper = () => {
+            const title = buttonHost.closest('[aria-hidden="true"]') && accessibleCardTitle(buttonHost);
+            wrapper.classList.toggle('by-title', Boolean(title));
+            if (title) title.after(wrapper);
+            else buttonHost.appendChild(wrapper);
+        };
+        mountWrapper();
         previewWrappersByHost.set(buttonHost, wrapper);
-        setupFloatingPreviewLayer(wrapper, buttonHost);
+        setupFloatingPreviewLayer(wrapper, buttonHost, mountWrapper);
         adjustWrapperPosition(wrapper, buttonHost);
     }
 
-    function setupFloatingPreviewLayer(wrapper, host) {
+    function setupFloatingPreviewLayer(wrapper, host, mountWrapper) {
         let restoreTimer = null;
         let watchdogInterval = null;
         let isFloating = false;
@@ -1504,7 +1810,13 @@ if (window.location.pathname.startsWith('/embed/')) {
                 wrapper.style.setProperty('height', 'auto', 'important');
                 if (dropdown) {
                     dropdown.style.top = buttonHeight + 'px';
-                    dropdown.style.left = '0';
+                    if (btnPos.includes('right')) {
+                        dropdown.style.left = 'auto';
+                        dropdown.style.right = '0';
+                    } else {
+                        dropdown.style.left = '0';
+                        dropdown.style.right = 'auto';
+                    }
                 }
                 return;
             }
@@ -1545,12 +1857,22 @@ if (window.location.pathname.startsWith('/embed/')) {
             wrapper.style.setProperty('height', protectionHeight + 'px', 'important');
             if (dropdown) {
                 dropdown.style.top = (paddingTop + buttonHeight) + 'px';
-                dropdown.style.left = paddingLeft + 'px';
+                if (isRight) {
+                    dropdown.style.left = 'auto';
+                    dropdown.style.right = margin + 'px';
+                } else {
+                    dropdown.style.left = paddingLeft + 'px';
+                    dropdown.style.right = 'auto';
+                }
             }
         };
 
         const keepPreviewAlive = () => {
             if (!isFloating) return;
+            if (!host.isConnected) {
+                restore();
+                return;
+            }
             if (wrapper.parentElement !== document.body) document.body.appendChild(wrapper);
             wrapper.classList.add('floating');
             positionFloatingWrapper();
@@ -1568,7 +1890,7 @@ if (window.location.pathname.startsWith('/embed/')) {
             isFloating = false;
             document.removeEventListener('pointermove', handlePointerMove, true);
             document.removeEventListener('scroll', handleScroll, true);
-            if (host.isConnected) host.appendChild(wrapper);
+            if (host.isConnected) mountWrapper();
             else wrapper.remove();
             wrapper.classList.remove('floating');
             wrapper.style.removeProperty('display');
@@ -1589,6 +1911,7 @@ if (window.location.pathname.startsWith('/embed/')) {
             const dropdown = wrapper.querySelector('.yt-preview-dropdown');
             dropdown?.style.removeProperty('top');
             dropdown?.style.removeProperty('left');
+            dropdown?.style.removeProperty('right');
         };
 
         const scheduleRestore = () => {
@@ -1642,9 +1965,9 @@ if (window.location.pathname.startsWith('/embed/')) {
             anchorRect = getVisibleThumbnailRect();
             const card = host.closest(
                 'ytd-rich-item-renderer, ytd-grid-video-renderer, ytd-compact-video-renderer, '
-                + 'ytd-video-renderer, ytd-playlist-video-renderer, '
-                + 'ytd-playlist-panel-video-renderer, ytd-reel-item-renderer, '
-                + 'ytd-rich-grid-slim-media'
+                + 'ytd-video-renderer, ytd-playlist-renderer, ytd-compact-playlist-renderer, '
+                + 'ytd-playlist-video-renderer, ytd-playlist-panel-video-renderer, '
+                + 'ytd-reel-item-renderer, ytd-rich-grid-slim-media, yt-lockup-view-model'
             );
             cardRect = (card || host).getBoundingClientRect();
             isFloating = true;
@@ -1718,6 +2041,7 @@ if (window.location.pathname.startsWith('/embed/')) {
 
             listIds.forEach(id => {
                 const list = PlaybackState.lists[id];
+                const safeId = escapeHTML(id);
                 html += `
                     <div class="yt-preview-submenu">
                         <button type="button" class="yt-preview-dropdown-item">
@@ -1725,13 +2049,13 @@ if (window.location.pathname.startsWith('/embed/')) {
                         </button>
                         <div class="yt-preview-submenu-content">
                             <div class="yt-preview-submenu-content-inner">
-                                <button type="button" class="yt-preview-dropdown-item primary" data-action="list-preview" data-list-id="${id}">
+                                <button type="button" class="yt-preview-dropdown-item primary" data-action="list-preview" data-list-id="${safeId}">
                                     ▶ Preview Now
                                 </button>
-                                <button type="button" class="yt-preview-dropdown-item" data-action="list-insert" data-list-id="${id}">
+                                <button type="button" class="yt-preview-dropdown-item" data-action="list-insert" data-list-id="${safeId}">
                                     ↳ Insert next
                                 </button>
-                                <button type="button" class="yt-preview-dropdown-item" data-action="list-append" data-list-id="${id}">
+                                <button type="button" class="yt-preview-dropdown-item" data-action="list-append" data-list-id="${safeId}">
                                     + Add to end
                                 </button>
                             </div>
@@ -1760,16 +2084,34 @@ if (window.location.pathname.startsWith('/embed/')) {
                 PlaybackState.queueAppend(videoId);
                 showNotification('Added to queue');
                 break;
-            case 'list-insert':
-                PlaybackState.listInsert(listId, videoId);
-                showNotification(`Added to ${PlaybackState.lists[listId].name}`);
-                refreshAllDropdowns();
-                break;
-            case 'list-append':
-                PlaybackState.listAppend(listId, videoId);
-                showNotification(`Added to ${PlaybackState.lists[listId].name}`);
-                refreshAllDropdowns();
-                break;
+            case 'list-insert': {
+                const targetList = PlaybackState.lists[listId];
+                if (!targetList) {
+                    showNotification('List no longer exists.');
+                    refreshAllDropdowns();
+                    break;
+                }
+                const listName = targetList.name;
+                return (async () => {
+                    await PlaybackState.listInsert(listId, videoId);
+                    showNotification(`Added to ${listName}`);
+                    refreshAllDropdowns();
+                })();
+            }
+            case 'list-append': {
+                const targetList = PlaybackState.lists[listId];
+                if (!targetList) {
+                    showNotification('List no longer exists.');
+                    refreshAllDropdowns();
+                    break;
+                }
+                const listName = targetList.name;
+                return (async () => {
+                    await PlaybackState.listAppend(listId, videoId);
+                    showNotification(`Added to ${listName}`);
+                    refreshAllDropdowns();
+                })();
+            }
         }
     }
 
@@ -1781,38 +2123,30 @@ if (window.location.pathname.startsWith('/embed/')) {
             return;
         }
 
-        // Save all titles
-        for (const v of videos) {
-            if (v.title) {
-                PlaybackState.saveVideoTitle(v.videoId, v.title);
-            }
-        }
-
         if (action === 'new-list') {
-            // Create new list with playlist name
-            const newListId = await PlaybackState.createList(playlistName);
-            for (const v of videos) {
-                await PlaybackState.listAppend(newListId, v.videoId);
-            }
-            showNotification(`Created "${playlistName}" with ${videos.length} videos`);
+            // Create new list with all playlist videos and titles in a single write
+            const { added } = await PlaybackState.createListWithVideos(playlistName, videos);
+            showNotification(`Created "${playlistName}" with ${added} video${added === 1 ? '' : 's'}`);
             refreshAllDropdowns();
         } else {
-            // Add to current source (queue or active list)
+            // Add to current source (queue or active list) in a single atomic write
             if (PlaybackState.activeSource === 'queue' || !PlaybackState.activeSource) {
-                for (const v of videos) {
-                    PlaybackState.queueAppend(v.videoId);
-                }
-                showNotification(`Added ${videos.length} videos to queue`);
+                const added = PlaybackState.queueAppendMany(videos);
+                showNotification(added ? `Added ${added} video${added === 1 ? '' : 's'} to queue`
+                    : 'All playlist videos are already in the queue.');
             } else if (PlaybackState.activeSource.startsWith('list:')) {
-                const currentListId = PlaybackState.activeSource.replace('list:', '');
-                for (const v of videos) {
-                    await PlaybackState.listAppend(currentListId, v.videoId);
+                const currentListId = PlaybackState.activeSource.slice(5);
+                const targetList = PlaybackState.lists[currentListId];
+                if (!targetList) {
+                    showNotification('Active list no longer exists.');
+                    return;
                 }
-                showNotification(`Added ${videos.length} videos to ${PlaybackState.lists[currentListId].name}`);
+                const added = await PlaybackState.listAppendMany(currentListId, videos);
+                showNotification(added ? `Added ${added} video${added === 1 ? '' : 's'} to ${targetList.name}`
+                    : `All playlist videos are already in ${targetList.name}.`);
                 refreshAllDropdowns();
             }
         }
-        PlaybackState.notifyChange();
     }
 
     // Setup dropdown event handlers
@@ -1947,16 +2281,27 @@ if (window.location.pathname.startsWith('/embed/')) {
                     showNotification('Added to queue');
                     break;
 
-                case 'list-insert':
+                case 'list-insert': {
+                    const targetList = PlaybackState.lists[listId];
+                    if (!targetList) {
+                        showNotification('List no longer exists.');
+                        refreshAllDropdowns();
+                        break;
+                    }
                     await PlaybackState.listInsert(listId, videoId);
-                    showNotification(`Added to ${PlaybackState.lists[listId].name}`);
+                    showNotification(`Added to ${targetList.name}`);
                     refreshAllDropdowns();
                     // Do NOT auto-play - just add to list
                     break;
+                }
 
                 case 'list-preview': {
                     const targetList = PlaybackState.lists[listId];
-                    if (!targetList) break;
+                    if (!targetList) {
+                        showNotification('List no longer exists.');
+                        refreshAllDropdowns();
+                        break;
+                    }
 
                     let targetIndex = targetList.items.indexOf(videoId);
                     if (targetIndex === -1) {
@@ -1974,12 +2319,19 @@ if (window.location.pathname.startsWith('/embed/')) {
                     break;
                 }
 
-                case 'list-append':
+                case 'list-append': {
+                    const targetList = PlaybackState.lists[listId];
+                    if (!targetList) {
+                        showNotification('List no longer exists.');
+                        refreshAllDropdowns();
+                        break;
+                    }
                     await PlaybackState.listAppend(listId, videoId);
-                    showNotification(`Added to ${PlaybackState.lists[listId].name}`);
+                    showNotification(`Added to ${targetList.name}`);
                     refreshAllDropdowns();
                     // Do NOT auto-play - just add to list
                     break;
+                }
 
                 case 'new-list':
                     const name = await showHtmlPrompt(document, {
@@ -2016,11 +2368,16 @@ if (window.location.pathname.startsWith('/embed/')) {
     }
 
     // Show notification toast
+    let notificationTimer = null;
+
     function showNotification(message) {
         let toast = document.querySelector('.yt-preview-toast');
         if (!toast) {
             toast = document.createElement('div');
             toast.className = 'yt-preview-toast';
+            toast.setAttribute('role', 'status');
+            toast.setAttribute('aria-live', 'polite');
+            toast.setAttribute('aria-atomic', 'true');
             toast.style.cssText = `
                 position: fixed;
                 bottom: 20px;
@@ -2033,19 +2390,24 @@ if (window.location.pathname.startsWith('/embed/')) {
                 font-size: 12px;
                 z-index: 2147483647;
                 transition: opacity 0.3s;
+                pointer-events: none;
             `;
-            document.body.appendChild(toast);
+            (document.body || document.documentElement).appendChild(toast);
         }
+        clearTimeout(notificationTimer);
         toast.textContent = message;
         toast.style.opacity = '1';
-        setTimeout(() => { toast.style.opacity = '0'; }, 2000);
+        notificationTimer = setTimeout(() => {
+            toast.style.opacity = '0';
+            notificationTimer = null;
+        }, 2000);
     }
 
     // Adjust wrapper position (similar to old button positioning)
     function adjustWrapperPosition(wrapper, container) {
         wrapper.style.zIndex = '2147483647';
 
-        if (btnPos.startsWith('bottom')) {
+        if (btnPos.startsWith('bottom') && container) {
             const thumbnail = container.querySelector('ytd-thumbnail') || container.querySelector('#thumbnail') || container.querySelector('ytd-reel-item-renderer') || container.querySelector('ytd-rich-grid-slim-media');
             if (thumbnail && thumbnail.offsetHeight > 0) {
                 const offset = thumbnail.offsetHeight - 40;
@@ -2058,8 +2420,13 @@ if (window.location.pathname.startsWith('/embed/')) {
                     wrapper.style.right = '8px';
                     wrapper.style.left = 'auto';
                 }
+                return;
             }
         }
+        wrapper.style.removeProperty('top');
+        wrapper.style.removeProperty('bottom');
+        wrapper.style.removeProperty('left');
+        wrapper.style.removeProperty('right');
     }
 
     // Legacy function kept for compatibility
@@ -2069,20 +2436,26 @@ if (window.location.pathname.startsWith('/embed/')) {
 
     // Helper to extract video ID
     function extractVideoId(videoUrl) {
-        const urlObj = new URL(videoUrl, "https://www.youtube.com");
+        if (!videoUrl) return null;
+        let urlObj;
+        try {
+            urlObj = new URL(videoUrl, "https://www.youtube.com");
+        } catch (_) {
+            return null;
+        }
+
+        const isValidId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(id);
 
         // Check for standard v= parameter
         const v = urlObj.searchParams.get("v");
-        if (v) return v;
+        if (isValidId(v)) return v;
 
-        // Check for Shorts URL path: /shorts/ID
-        if (urlObj.pathname.includes('/shorts/')) {
-            const parts = urlObj.pathname.split('/');
-            // Path is usually like /shorts/VIDEO_ID or /shorts/VIDEO_ID/other
-            // parts[0] is empty, parts[1] is shorts, parts[2] is ID
-            const shortsIndex = parts.indexOf('shorts');
-            if (shortsIndex !== -1 && parts[shortsIndex + 1]) {
-                return parts[shortsIndex + 1];
+        // Check for Shorts or Live URL paths: /shorts/ID or /live/ID
+        const parts = urlObj.pathname.split('/').filter(Boolean);
+        for (const segment of ['shorts', 'live']) {
+            const idx = parts.indexOf(segment);
+            if (idx !== -1 && isValidId(parts[idx + 1])) {
+                return parts[idx + 1];
             }
         }
 
@@ -2114,14 +2487,18 @@ if (window.location.pathname.startsWith('/embed/')) {
             }
         }
 
-        // Priority 2: Standard video title selectors (for regular video cards)
+        // Priority 2: Standard and modern (yt-lockup-view-model) video title selectors
         const selectors = [
             '#video-title',
             '#video-title-link',
             'a#video-title',
             '[id="video-title"]',
             'yt-formatted-string#video-title',
+            'a.yt-lockup-metadata-view-model__title',
+            '.yt-lockup-metadata-view-model-wiz__title',
+            'yt-lockup-metadata-view-model h3',
             'h3 a',
+            'h3 .yt-core-attributed-string',
             '.title'
         ];
 
@@ -2135,7 +2512,7 @@ if (window.location.pathname.startsWith('/embed/')) {
         }
 
         // Priority 3: Try aria-label on video links (extract just the video name)
-        const links = container.querySelectorAll('a[href*="/watch"], a[href*="/shorts/"]');
+        const links = container.querySelectorAll('a[href*="/watch"], a[href*="/shorts/"], a[href*="/live/"]');
         for (const link of links) {
             const label = link.getAttribute('aria-label') || link.getAttribute('title');
             if (label) {
@@ -2148,9 +2525,9 @@ if (window.location.pathname.startsWith('/embed/')) {
 
         // Priority 4: For mix videos on home/search pages, check parent elements
         // Mix videos can appear as regular video cards but might have different structure
-        const parentItem = container.closest('ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer');
+        const parentItem = container.closest('ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer, yt-lockup-view-model');
         if (parentItem && parentItem !== container) {
-            const titleEl = parentItem.querySelector('#video-title, a#video-title');
+            const titleEl = parentItem.querySelector('#video-title, a#video-title, a.yt-lockup-metadata-view-model__title, h3 a');
             if (titleEl) {
                 const title = titleEl.getAttribute('title') || titleEl.textContent?.trim();
                 if (title) return title;
@@ -2181,10 +2558,12 @@ if (window.location.pathname.startsWith('/embed/')) {
             // Get playlist name
             let playlistName = null;
 
-            // Try to find playlist title in the page
+            // Try to find playlist title in the page (legacy and modern headers)
             const playlistTitleEl = document.querySelector(
                 'ytd-playlist-header-renderer #container h1 a, ' +
                 'ytd-playlist-header-renderer .metadata-wrapper yt-formatted-string, ' +
+                'yt-page-header-view-model h1, ' +
+                'yt-dynamic-text-view-model h1, ' +
                 '#playlist-header h3 a, ' +
                 'ytd-playlist-panel-renderer #playlist-title, ' +
                 '#header-description h3'
@@ -2215,12 +2594,14 @@ if (window.location.pathname.startsWith('/embed/')) {
             'ytd-playlist-panel-video-renderer a#video-title'
         );
         const videos = [];
+        const seen = new Set();
         items.forEach(item => {
             const href = item.getAttribute('href');
             if (href) {
                 const videoId = extractVideoId(href);
                 const title = item.getAttribute('title') || item.textContent?.trim();
-                if (videoId) {
+                if (videoId && !seen.has(videoId)) {
+                    seen.add(videoId);
                     videos.push({ videoId, title });
                 }
             }
@@ -2230,35 +2611,51 @@ if (window.location.pathname.startsWith('/embed/')) {
 
     // Show playlist action dialog
     function showPlaylistActionDialog(playlistInfo, videoId, videoTitle, callback) {
-        // Remove existing dialog if any
-        const existing = document.querySelector('.yt-preview-playlist-dialog');
-        if (existing) existing.remove();
+        // Remove existing dialog and backdrop if any
+        document.querySelectorAll('.yt-preview-playlist-dialog, .yt-preview-playlist-backdrop').forEach(el => el.remove());
 
-        const dialog = document.createElement('div');
-        dialog.className = 'yt-preview-playlist-dialog';
-        dialog.style.cssText = `
-            position: fixed;
-            top: 50%;
-            left: 50%;
-            transform: translate(-50%, -50%);
+        const titleId = 'yt-preview-playlist-dialog-title';
+        const modal = document.createElement('dialog');
+        const useNativeModal = typeof modal.showModal === 'function';
+        let root = modal;
+        let fallbackBackdrop = null;
+
+        if (useNativeModal) {
+            modal.className = 'yt-preview-modal yt-preview-playlist-dialog';
+            modal.setAttribute('closedby', 'any');
+            modal.setAttribute('aria-labelledby', titleId);
+        } else {
+            fallbackBackdrop = document.createElement('div');
+            fallbackBackdrop.className = 'yt-preview-playlist-backdrop';
+            fallbackBackdrop.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:2147483646;';
+            root = document.createElement('div');
+            root.className = 'yt-preview-playlist-dialog';
+            root.setAttribute('role', 'dialog');
+            root.setAttribute('aria-modal', 'true');
+            root.setAttribute('aria-labelledby', titleId);
+            root.style.cssText = 'position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:2147483647;';
+        }
+
+        const surface = document.createElement('div');
+        surface.style.cssText = `
+            position: relative;
             background: rgba(28, 28, 28, 0.98);
             border: 1px solid rgba(255, 255, 255, 0.2);
             border-radius: 12px;
             padding: 20px;
-            z-index: 2147483647;
             min-width: 320px;
             max-width: 400px;
             box-shadow: 0 8px 32px rgba(0, 0, 0, 0.6);
-            font-family: 'YouTube Sans', 'Roboto', sans-serif;
+            font-family: 'YouTube Sans', 'Roboto', Arial, sans-serif;
         `;
 
-        dialog.innerHTML = `
-            <div style="margin-bottom: 16px;">
-                <h3 style="margin: 0 0 8px 0; color: #fff; font-size: 16px;">Playlist Detected</h3>
+        surface.innerHTML = `
+            <div style="margin-bottom: 16px; padding-right: 24px;">
+                <h2 id="${titleId}" style="margin: 0 0 8px 0; color: #fff; font-size: 16px;">Playlist Detected</h2>
                 <p style="margin: 0; color: #aaa; font-size: 12px;">${escapeHTML(playlistInfo.name)} (${playlistInfo.videoCount} videos)</p>
             </div>
             <div style="display: flex; flex-direction: column; gap: 8px;">
-                <button class="dialog-btn" data-action="single" style="
+                <button type="button" class="dialog-btn" data-action="single" style="
                     background: rgba(255, 255, 255, 0.1);
                     border: 1px solid rgba(255, 255, 255, 0.2);
                     border-radius: 6px;
@@ -2269,9 +2666,9 @@ if (window.location.pathname.startsWith('/embed/')) {
                     text-align: left;
                 ">
                     <strong>Add this video only</strong>
-                    <span style="display: block; font-size: 11px; color: #888; margin-top: 2px;">${escapeHTML(videoTitle || videoId)}</span>
+                    <span style="display: block; font-size: 11px; color: #aaa; margin-top: 2px;">${escapeHTML(videoTitle || videoId)}</span>
                 </button>
-                <button class="dialog-btn" data-action="all-new" style="
+                <button type="button" class="dialog-btn" data-action="all-new" style="
                     background: rgba(255, 0, 0, 0.2);
                     border: 1px solid rgba(255, 0, 0, 0.3);
                     border-radius: 6px;
@@ -2282,9 +2679,9 @@ if (window.location.pathname.startsWith('/embed/')) {
                     text-align: left;
                 ">
                     <strong>Import entire playlist</strong>
-                    <span style="display: block; font-size: 11px; color: #888; margin-top: 2px;">Create new list: "${escapeHTML(playlistInfo.name)}"</span>
+                    <span style="display: block; font-size: 11px; color: #aaa; margin-top: 2px;">Create new list: "${escapeHTML(playlistInfo.name)}"</span>
                 </button>
-                <button class="dialog-btn" data-action="all-current" style="
+                <button type="button" class="dialog-btn" data-action="all-current" style="
                     background: rgba(255, 255, 255, 0.1);
                     border: 1px solid rgba(255, 255, 255, 0.2);
                     border-radius: 6px;
@@ -2295,67 +2692,76 @@ if (window.location.pathname.startsWith('/embed/')) {
                     text-align: left;
                 ">
                     <strong>Add all to current queue/list</strong>
-                    <span style="display: block; font-size: 11px; color: #888; margin-top: 2px;">Append ${playlistInfo.videoCount} videos</span>
+                    <span style="display: block; font-size: 11px; color: #aaa; margin-top: 2px;">Append ${playlistInfo.videoCount} videos</span>
                 </button>
             </div>
-            <button class="dialog-cancel" style="
+            <button type="button" class="dialog-cancel" aria-label="Cancel" style="
                 position: absolute;
                 top: 12px;
                 right: 12px;
                 background: none;
                 border: none;
-                color: #888;
+                color: #aaa;
                 font-size: 18px;
                 cursor: pointer;
-                padding: 4px;
+                padding: 4px 6px;
             ">✕</button>
         `;
 
-        // Add backdrop
-        const backdrop = document.createElement('div');
-        backdrop.className = 'yt-preview-playlist-backdrop';
-        backdrop.style.cssText = `
-            position: fixed;
-            top: 0;
-            left: 0;
-            right: 0;
-            bottom: 0;
-            background: rgba(0, 0, 0, 0.5);
-            z-index: 2147483646;
-        `;
+        root.appendChild(surface);
 
-        document.body.appendChild(backdrop);
-        document.body.appendChild(dialog);
+        let settled = false;
+        const finish = (choice) => {
+            if (settled) return;
+            settled = true;
+            if (!useNativeModal) document.removeEventListener('keydown', handleEscape, true);
+            fallbackBackdrop?.remove();
+            root.remove();
+            callback(choice || null);
+        };
+        const closeWith = (choice) => {
+            if (useNativeModal && modal.open) {
+                modal.close(choice || '');
+            } else {
+                finish(choice);
+            }
+        };
+        const handleEscape = (event) => {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                finish(null);
+            }
+        };
 
-        // Handle button clicks
-        dialog.querySelectorAll('.dialog-btn').forEach(btn => {
-            btn.addEventListener('mouseenter', () => btn.style.background = 'rgba(255, 0, 0, 0.3)');
+        surface.querySelectorAll('.dialog-btn').forEach(btn => {
+            btn.addEventListener('mouseenter', () => { btn.style.background = 'rgba(255, 0, 0, 0.3)'; });
             btn.addEventListener('mouseleave', () => {
-                if (btn.dataset.action === 'all-new') {
-                    btn.style.background = 'rgba(255, 0, 0, 0.2)';
-                } else {
-                    btn.style.background = 'rgba(255, 255, 255, 0.1)';
-                }
+                btn.style.background = btn.dataset.action === 'all-new'
+                    ? 'rgba(255, 0, 0, 0.2)'
+                    : 'rgba(255, 255, 255, 0.1)';
             });
-            btn.addEventListener('click', () => {
-                backdrop.remove();
-                dialog.remove();
-                callback(btn.dataset.action);
-            });
+            btn.addEventListener('click', () => closeWith(btn.dataset.action));
         });
 
-        // Handle cancel
-        dialog.querySelector('.dialog-cancel').addEventListener('click', () => {
-            backdrop.remove();
-            dialog.remove();
-            callback(null);
-        });
+        surface.querySelector('.dialog-cancel').addEventListener('click', () => closeWith(null));
 
-        backdrop.addEventListener('click', () => {
-            backdrop.remove();
-            dialog.remove();
-            callback(null);
-        });
+        if (useNativeModal) {
+            modal.addEventListener('close', () => {
+                const value = modal.returnValue;
+                modal.returnValue = '';
+                finish(value || null);
+            });
+            attachDialogLightDismissFallback(modal);
+            (document.body || document.documentElement).appendChild(modal);
+            modal.showModal();
+        } else {
+            fallbackBackdrop.addEventListener('click', () => finish(null));
+            document.addEventListener('keydown', handleEscape, true);
+            (document.body || document.documentElement).appendChild(fallbackBackdrop);
+            (document.body || document.documentElement).appendChild(root);
+        }
+
+        surface.querySelector('.dialog-btn')?.focus();
     }
 
     // --- Helper: Close YouTube's native mini player ---
@@ -2423,8 +2829,23 @@ if (window.location.pathname.startsWith('/embed/')) {
     }
 
     // --- Helper: Construct Proxy URL ---
+    function getSafeProxyBase() {
+        const trimmed = String(iframeProxyUrl || '').trim();
+        if (!trimmed) return DEFAULT_PROXY_URL;
+        try {
+            const parsed = new URL(trimmed);
+            if (parsed.protocol === 'https:'
+                || (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'))) {
+                return trimmed;
+            }
+        } catch (_) {
+            // Fall back to default hosted player for malformed URLs.
+        }
+        return DEFAULT_PROXY_URL;
+    }
+
     function getProxyUrl(videoId) {
-        let embedSrc = iframeProxyUrl;
+        let embedSrc = getSafeProxyBase();
 
         // Logic for "daltoncabrera.github.io" style proxies that expect ?v=
         if (embedSrc.includes('youtube-video-preview')) {
@@ -2437,18 +2858,72 @@ if (window.location.pathname.startsWith('/embed/')) {
                 // If it ends with a file (e.g. index.html), assume we just append ?v=
                 embedSrc += '?v=';
             }
-            embedSrc = embedSrc + videoId;
+            embedSrc = embedSrc + encodeURIComponent(videoId);
         } else if (embedSrc.includes('?v=') || embedSrc.endsWith('=')) {
             // Generic query param proxy
-            embedSrc = embedSrc + videoId;
+            embedSrc = embedSrc + encodeURIComponent(videoId);
         } else {
             // Fallback for standard path-based proxies like "/embed/"
             if (!embedSrc.endsWith('/')) {
                 embedSrc += '/';
             }
-            embedSrc = embedSrc + videoId + "?autoplay=1";
+            embedSrc = embedSrc + encodeURIComponent(videoId) + "?autoplay=1";
         }
         return embedSrc;
+    }
+
+    // Shared deduplicated & throttled oEmbed video title fetcher
+    const inFlightTitleRequests = new Map();
+
+    async function fetchYouTubeTitle(videoId) {
+        const storedTitle = PlaybackState.getVideoTitle(videoId);
+        if (storedTitle) return { title: storedTitle, fetched: false };
+        if (inFlightTitleRequests.has(videoId)) return inFlightTitleRequests.get(videoId);
+
+        const request = (async () => {
+            try {
+                const response = await fetch(
+                    `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`,
+                    { signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined }
+                );
+                if (response.ok) {
+                    const data = await response.json();
+                    if (typeof data?.title === 'string' && data.title) {
+                        return { title: data.title, fetched: true };
+                    }
+                }
+            } catch (error) {
+                console.warn('[Title] Failed to fetch title for:', videoId, error?.message || error);
+            }
+            return { title: videoId, fetched: false };
+        })().finally(() => {
+            inFlightTitleRequests.delete(videoId);
+        });
+
+        inFlightTitleRequests.set(videoId, request);
+        return request;
+    }
+
+    async function fetchTitlesInBatches(videoIds, { onTitle, shouldContinue = () => true, concurrency = 5 } = {}) {
+        const missing = [...new Set(videoIds)].filter(id => !PlaybackState.getVideoTitle(id));
+        if (!missing.length) return;
+        const newlyFetched = {};
+        let cursor = 0;
+
+        async function worker() {
+            while (cursor < missing.length && shouldContinue()) {
+                const videoId = missing[cursor++];
+                const { title, fetched } = await fetchYouTubeTitle(videoId);
+                if (fetched) newlyFetched[videoId] = title;
+                if (shouldContinue()) onTitle?.(videoId, title);
+            }
+        }
+
+        const workerCount = Math.min(concurrency, missing.length);
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+        if (Object.keys(newlyFetched).length) {
+            await PlaybackState.saveVideoTitles(newlyFetched);
+        }
     }
 
     function getProxyOrigin(videoId) {
@@ -2702,8 +3177,10 @@ if (window.location.pathname.startsWith('/embed/')) {
             const sourceItems = source === 'queue'
                 ? PlaybackState.queue
                 : PlaybackState.lists[source?.slice(5)]?.items;
-            if (!sourceItems || sourceItems[index] !== videoId) return;
-            sourceItems.splice(index, 1);
+            if (!sourceItems) return;
+            const currentPos = sourceItems[index] === videoId ? index : sourceItems.indexOf(videoId);
+            if (currentPos === -1) return;
+            sourceItems.splice(currentPos, 1);
 
             if (wasCurrent) {
                 PlaybackState.activeSource = `list:${targetListId}`;
@@ -2743,19 +3220,52 @@ if (window.location.pathname.startsWith('/embed/')) {
         }
     }
 
+    let zenTabId = null;
+    let previewRequest = 0;
+
+    function closeOtherPreviewPlayers(mode) {
+        previewRequest++;
+        if (mode !== 'zen') {
+            zenTabId = null;
+            sendRuntimeMessageSafely({ action: 'closeZenPreview' });
+        }
+        if (mode !== 'embed') {
+            const overlay = document.querySelector('.yt-preview-embed-overlay');
+            if (overlay) {
+                overlay.dispatchEvent(new Event('yt-preview-cleanup'));
+                overlay.remove();
+                PlaybackState.onStateChange = null;
+            }
+        }
+        // Closing PiP to replace it must not clear the queue or offer restore.
+        const pip = window.documentPictureInPicture?.window;
+        if (pip) {
+            if (pipRestoreUnloadHandler) {
+                window.removeEventListener('pagehide', pipRestoreUnloadHandler);
+                pipRestoreUnloadHandler = null;
+            }
+            PlaybackState.pipWindow = null;
+            PlaybackState.onStateChange = null;
+            pip.close();
+        }
+        return previewRequest;
+    }
+
     // Strategy 1: Zen Popup (uses YouTube's native watch player)
-    function openZenPopup(videoId) {
-        const playerUrl = new URL('https://www.youtube.com/watch');
-        playerUrl.searchParams.set('v', videoId);
-        playerUrl.searchParams.set('preview_popup', '1');
-        playerUrl.searchParams.set('autoplay', '1');
-
-        const width = 854;
-        const height = 480;
-        const left = (window.screen.width / 2) - (width / 2);
-        const top = (window.screen.height / 2) - (height / 2);
-
-        window.open(playerUrl.href, "YouTubePreview", `width=${width},height=${height},top=${top},left=${left},resizable=yes,scrollbars=no,status=no,toolbar=no,menubar=no,location=no`);
+    async function openZenPopup(videoId) {
+        const request = ++previewRequest;
+        const response = await sendRuntimeMessageSafely({ action: 'openZenPreview', videoId });
+        if (request !== previewRequest) return;
+        if (!response?.success) {
+            PlaybackState.isPlaying = Boolean(PlaybackState.pipWindow || zenTabId != null
+                || document.querySelector('.yt-preview-embed-overlay'));
+            showNotification('Could not open the Zen window. Please try again.');
+            return;
+        }
+        closeOtherPreviewPlayers('zen');
+        zenTabId = response.tabId;
+        closeYouTubeMiniPlayer();
+        startMiniPlayerWatcher();
     }
 
     // Strategy 2: Picture-in-Picture (Always on Top)
@@ -2773,19 +3283,8 @@ if (window.location.pathname.startsWith('/embed/')) {
             return;
         }
 
+        const request = closeOtherPreviewPlayers('pip');
         try {
-            // Close existing PiP window if open
-            if (window.documentPictureInPicture.window) {
-                // Replacing a player is not a user closing their session.
-                if (pipRestoreUnloadHandler) {
-                    window.removeEventListener('pagehide', pipRestoreUnloadHandler);
-                    pipRestoreUnloadHandler = null;
-                }
-                PlaybackState.pipWindow = null;
-                PlaybackState.onStateChange = null;
-                window.documentPictureInPicture.window.close();
-            }
-
             // Close YouTube's native mini player if active and start watching
             closeYouTubeMiniPlayer();
             startMiniPlayerWatcher();
@@ -2798,6 +3297,11 @@ if (window.location.pathname.startsWith('/embed/')) {
                 width: size.width,
                 height: size.height + 46
             });
+
+            if (request !== previewRequest) {
+                if (pipWindow !== PlaybackState.pipWindow) pipWindow.close();
+                return;
+            }
 
             // Store reference
             PlaybackState.pipWindow = pipWindow;
@@ -2955,8 +3459,33 @@ if (window.location.pathname.startsWith('/embed/')) {
                             box-shadow: 0 4px 12px rgba(0, 0, 0, 0.6);
                             overflow: hidden;
                         }
-                        .pip-source-indicator:hover .pip-source-dropdown {
+                        .pip-source-indicator:hover .pip-source-dropdown,
+                        .pip-source-indicator:focus-within .pip-source-dropdown {
                             display: block;
+                        }
+                        button:focus-visible,
+                        .pip-source-indicator:focus-visible,
+                        .pip-sidebar-item:focus-visible {
+                            outline: 2px solid #3ea6ff;
+                            outline-offset: 2px;
+                        }
+                        dialog.yt-preview-modal {
+                            padding: 0;
+                            border: none;
+                            background: transparent;
+                            color: inherit;
+                            max-width: calc(100vw - 24px);
+                            max-height: calc(100vh - 24px);
+                            overflow: visible;
+                        }
+                        dialog.yt-preview-modal:modal {
+                            overscroll-behavior: contain;
+                        }
+                        dialog.yt-preview-modal::backdrop {
+                            background: rgba(0, 0, 0, 0.68);
+                            backdrop-filter: blur(4px);
+                            overflow: hidden;
+                            overscroll-behavior: contain;
                         }
                         .pip-source-item {
                             padding: 8px 12px;
@@ -3249,6 +3778,7 @@ if (window.location.pathname.startsWith('/embed/')) {
                             <div class="pip-container">
                                 <div class="pip-video-surface">
                                     <iframe id="pip-iframe"
+                                        title="YouTube Preview Player"
                                         src="${escapeHTML(embedSrc)}"
                                         allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                                         allowfullscreen>
@@ -3256,24 +3786,24 @@ if (window.location.pathname.startsWith('/embed/')) {
                                 </div>
                                 <div class="pip-control-bar">
                                     <div class="pip-bar-left">
-                                        <div class="pip-source-indicator" id="pip-source">
+                                        <div class="pip-source-indicator" id="pip-source" tabindex="0" aria-label="Switch playback source">
                                             ${escapeHTML(PlaybackState.getActiveSourceName())} ▼
                                             <div class="pip-source-dropdown" id="pip-source-dropdown">
                                                 ${sourceOptions}
                                             </div>
                                         </div>
-                                        <button class="pip-list-toggle" id="pip-list-toggle" title="Show playlist" aria-label="Show playlist">${controlIcon('list')}</button>
+                                        <button type="button" class="pip-list-toggle" id="pip-list-toggle" title="Show playlist" aria-label="Show playlist" aria-expanded="false">${controlIcon('list')}</button>
                                     </div>
                                     <div class="pip-bar-center">
-                                        <button class="pip-bar-btn" id="pip-prev" title="Previous" aria-label="Previous">${controlIcon('previous')}</button>
-                                        <button class="pip-bar-btn pip-play-pause" id="pip-pause" title="Pause" aria-label="Pause">${controlIcon('pause')}</button>
-                                        <button class="pip-bar-btn" id="pip-next" title="Next" aria-label="Next">${controlIcon('next')}</button>
+                                        <button type="button" class="pip-bar-btn" id="pip-prev" title="Previous" aria-label="Previous">${controlIcon('previous')}</button>
+                                        <button type="button" class="pip-bar-btn pip-play-pause" id="pip-pause" title="Pause" aria-label="Pause">${controlIcon('pause')}</button>
+                                        <button type="button" class="pip-bar-btn" id="pip-next" title="Next" aria-label="Next">${controlIcon('next')}</button>
                                     </div>
                                     <div class="pip-bar-right">
-                                        <button class="pip-bar-btn pip-toggle-btn ${shuffleMode ? 'active' : ''}" id="pip-shuffle" title="Shuffle" aria-label="Shuffle">${controlIcon('shuffle')}</button>
-                                        <button class="pip-bar-btn pip-toggle-btn ${repeatMode ? 'active' : ''}" id="pip-repeat" title="Repeat" aria-label="Repeat">${controlIcon('repeat')}</button>
+                                        <button type="button" class="pip-bar-btn pip-toggle-btn ${shuffleMode ? 'active' : ''}" id="pip-shuffle" title="Shuffle" aria-label="Shuffle" aria-pressed="${shuffleMode}">${controlIcon('shuffle')}</button>
+                                        <button type="button" class="pip-bar-btn pip-toggle-btn ${repeatMode ? 'active' : ''}" id="pip-repeat" title="Repeat" aria-label="Repeat" aria-pressed="${repeatMode}">${controlIcon('repeat')}</button>
                                         <span class="pip-queue-counter" id="pip-counter">${PlaybackState.getPositionInfo() || ''}</span>
-                                        <button class="pip-bar-btn" id="pip-focus-tab" title="Focus YouTube tab" aria-label="Focus YouTube tab">${controlIcon('focus')}</button>
+                                        <button type="button" class="pip-bar-btn" id="pip-focus-tab" title="Focus YouTube tab" aria-label="Focus YouTube tab">${controlIcon('focus')}</button>
                                     </div>
                                 </div>
                             </div>
@@ -3281,21 +3811,21 @@ if (window.location.pathname.startsWith('/embed/')) {
                         <div class="pip-sidebar" id="pip-sidebar">
                             <div class="pip-sidebar-header">
                                 <div class="pip-sidebar-source-wrap">
-                                    <button class="pip-sidebar-heading" id="pip-sidebar-title" title="Switch list">Playlist ▾</button>
+                                    <button type="button" class="pip-sidebar-heading" id="pip-sidebar-title" title="Switch list">Playlist ▾</button>
                                     <div class="pip-sidebar-source-menu" id="pip-sidebar-source-menu"></div>
                                 </div>
                                 <div class="pip-sidebar-menu-wrap">
-                                    <button class="pip-sidebar-icon-btn" id="pip-sidebar-menu-toggle" title="List options" aria-label="List options">${controlIcon('gear')}</button>
+                                    <button type="button" class="pip-sidebar-icon-btn" id="pip-sidebar-menu-toggle" title="List options" aria-label="List options">${controlIcon('gear')}</button>
                                     <div class="pip-sidebar-menu" id="pip-sidebar-menu">
-                                        <button data-action="sort" data-sort="title-asc">Sort A–Z</button>
-                                        <button data-action="sort" data-sort="title-desc">Sort Z–A</button>
+                                        <button type="button" data-action="sort" data-sort="title-asc">Sort A–Z</button>
+                                        <button type="button" data-action="sort" data-sort="title-desc">Sort Z–A</button>
                                         <div class="pip-sidebar-menu-divider"></div>
-                                        <button data-action="rename">Rename list</button>
-                                        <button data-action="clear">Clear list</button>
-                                        <button class="danger" data-action="delete">Delete list</button>
+                                        <button type="button" data-action="rename">Rename list</button>
+                                        <button type="button" data-action="clear">Clear list</button>
+                                        <button type="button" class="danger" data-action="delete">Delete list</button>
                                     </div>
                                 </div>
-                                <button class="pip-sidebar-close pip-sidebar-icon-btn" id="pip-sidebar-close" title="Close list" aria-label="Close list">${controlIcon('chevronRight')}</button>
+                                <button type="button" class="pip-sidebar-close pip-sidebar-icon-btn" id="pip-sidebar-close" title="Close list" aria-label="Close list">${controlIcon('chevronRight')}</button>
                             </div>
                             <div class="pip-sidebar-list" id="pip-sidebar-list">
                             </div>
@@ -3359,6 +3889,7 @@ if (window.location.pathname.startsWith('/embed/')) {
             });
 
         } catch (error) {
+            if (request !== previewRequest) return;
             console.error('[YouTube Preview] Failed to open PiP window:', error);
             openEmbeddedProxy(videoId);
         }
@@ -3379,14 +3910,15 @@ if (window.location.pathname.startsWith('/embed/')) {
 
         Object.keys(PlaybackState.lists).forEach(id => {
             const list = PlaybackState.lists[id];
+            const safeId = escapeHTML(id);
             const isActive = activeSource === `list:${id}`;
             const isEmpty = list.items.length === 0;
             html += `
-                <div class="pip-source-item ${isActive ? 'active' : ''} ${isEmpty ? 'disabled' : ''}" data-source="list:${id}">
+                <div class="pip-source-item ${isActive ? 'active' : ''} ${isEmpty ? 'disabled' : ''}" data-source="list:${safeId}">
                     <span class="pip-source-name">${escapeHTML(list.name)} ${isEmpty ? '(empty)' : `(${list.items.length})`}</span>
                     <span class="pip-source-actions">
-                        <button class="pip-list-action" data-action="rename" data-list-id="${id}" title="Rename">✎</button>
-                        <button class="pip-list-action" data-action="delete" data-list-id="${id}" title="Delete">✕</button>
+                        <button type="button" class="pip-list-action" data-action="rename" data-list-id="${safeId}" title="Rename" aria-label="Rename ${escapeHTML(list.name)}">✎</button>
+                        <button type="button" class="pip-list-action" data-action="delete" data-list-id="${safeId}" title="Delete" aria-label="Delete ${escapeHTML(list.name)}">✕</button>
                     </span>
                 </div>
             `;
@@ -3404,6 +3936,13 @@ if (window.location.pathname.startsWith('/embed/')) {
         const pauseBtn = doc.getElementById('pip-pause');
         const iframe = doc.getElementById('pip-iframe');
         let isPaused = false;
+
+        function setPausedState(paused) {
+            isPaused = Boolean(paused);
+            pauseBtn.innerHTML = controlIcon(isPaused ? 'play' : 'pause');
+            pauseBtn.title = isPaused ? 'Play' : 'Pause';
+            pauseBtn.setAttribute('aria-label', pauseBtn.title);
+        }
 
         // Update button states
         function updateNavButtons() {
@@ -3428,9 +3967,11 @@ if (window.location.pathname.startsWith('/embed/')) {
             const repeatBtnEl = doc.getElementById('pip-repeat');
             if (shuffleBtnEl) {
                 shuffleBtnEl.classList.toggle('active', shuffleMode);
+                shuffleBtnEl.setAttribute('aria-pressed', String(Boolean(shuffleMode)));
             }
             if (repeatBtnEl) {
                 repeatBtnEl.classList.toggle('active', repeatMode);
+                repeatBtnEl.setAttribute('aria-pressed', String(Boolean(repeatMode)));
             }
         }
 
@@ -3439,6 +3980,7 @@ if (window.location.pathname.startsWith('/embed/')) {
             console.log('[Nav] Navigating to:', videoId);
             if (videoId) {
                 PlaybackState.currentVideoId = videoId;
+                setPausedState(false);
                 loadVideoWithoutReplacingFrame(iframe, videoId);
                 updateNavButtons();
                 updateSidebar();
@@ -3484,10 +4026,7 @@ if (window.location.pathname.startsWith('/embed/')) {
             } catch (err) {
                 console.warn('[Pause] postMessage failed:', err);
             }
-            isPaused = !isPaused;
-            pauseBtn.innerHTML = controlIcon(isPaused ? 'play' : 'pause');
-            pauseBtn.title = isPaused ? 'Play' : 'Pause';
-            pauseBtn.setAttribute('aria-label', pauseBtn.title);
+            setPausedState(!isPaused);
         });
 
         // Shuffle toggle handler
@@ -3608,13 +4147,10 @@ if (window.location.pathname.startsWith('/embed/')) {
                     e.preventDefault();
                     e.stopPropagation();
 
-                    // Clear the queue
-                    PlaybackState.queue = [];
-                    PlaybackState.currentIndex = -1;
-                    PlaybackState.currentVideoId = null;
-                    PlaybackState.notifyChange();
+                    // Persist queue removal without clobbering an active saved list
+                    PlaybackState.clearQueue();
                     updateNavButtons();
-                    showNotification('Queue cleared');
+                    if (typeof showNotification === 'function') showNotification('Queue cleared');
 
                     return;
                 }
@@ -3641,6 +4177,7 @@ if (window.location.pathname.startsWith('/embed/')) {
                     input.type = 'text';
                     input.value = list.name;
                     input.className = 'pip-rename-input';
+                    input.setAttribute('aria-label', 'Rename list');
                     input.style.cssText = `
                         flex: 1;
                         background: rgba(255,255,255,0.1);
@@ -3649,7 +4186,6 @@ if (window.location.pathname.startsWith('/embed/')) {
                         color: white;
                         font-size: 11px;
                         padding: 4px 6px;
-                        outline: none;
                     `;
 
                     // Prevent click from bubbling
@@ -3661,8 +4197,11 @@ if (window.location.pathname.startsWith('/embed/')) {
                     input.focus();
                     input.select();
 
-                    // Save on Enter or blur
+                    let renameFinished = false;
+                    // Save on Enter or blur (unless cancelled via Escape)
                     const saveRename = async () => {
+                        if (renameFinished) return;
+                        renameFinished = true;
                         const newName = input.value.trim();
                         if (newName && newName !== list.name) {
                             await PlaybackState.renameList(listId, newName);
@@ -3673,9 +4212,11 @@ if (window.location.pathname.startsWith('/embed/')) {
                     input.addEventListener('keydown', (ev) => {
                         if (ev.key === 'Enter') {
                             ev.preventDefault();
+                            if (ev.isComposing || ev.keyCode === 229) return;
                             saveRename();
                         } else if (ev.key === 'Escape') {
                             ev.preventDefault();
+                            renameFinished = true;
                             updateNavButtons();
                         }
                     });
@@ -3721,19 +4262,26 @@ if (window.location.pathname.startsWith('/embed/')) {
             updateNavButtons();
         };
 
-        // Listen for video ended message from proxy to auto-play next
+        // Listen for playback events from proxy iframe (auto-play next & play/pause sync)
         // Note: The iframe posts to its parent, which is the PiP window
         pipWindow.addEventListener('message', (e) => {
-            // Verify it's a video ended event
-            if (e.source === iframe.contentWindow && e.data && e.data.action === 'videoEnded') {
+            if (e.source !== iframe.contentWindow || !e.data) return;
+            const expectedOrigin = getProxyOrigin(PlaybackState.currentVideoId);
+            if (expectedOrigin !== '*' && e.origin && e.origin !== expectedOrigin) return;
+
+            if (e.data.action === 'videoEnded') {
                 console.log('[AutoPlay] Video ended, checking for next...');
                 const nextVideoId = PlaybackState.next();
                 if (nextVideoId) {
                     console.log('[AutoPlay] Playing next video:', nextVideoId);
                     navigateToVideo(nextVideoId);
                 } else {
+                    setPausedState(true);
                     console.log('[AutoPlay] No more videos in queue/list');
                 }
+            } else if (e.data.action === 'playbackState') {
+                if (e.data.state === 'playing') setPausedState(false);
+                else if (e.data.state === 'paused') setPausedState(true);
             }
         });
 
@@ -3753,7 +4301,9 @@ if (window.location.pathname.startsWith('/embed/')) {
         listToggle.addEventListener('click', (e) => {
             e.stopPropagation();
             sidebar.classList.toggle('open');
-            if (sidebar.classList.contains('open')) {
+            const isOpen = sidebar.classList.contains('open');
+            listToggle.setAttribute('aria-expanded', String(isOpen));
+            if (isOpen) {
                 updateSidebar();
             }
         });
@@ -3762,13 +4312,14 @@ if (window.location.pathname.startsWith('/embed/')) {
         sidebarClose.addEventListener('click', (e) => {
             e.stopPropagation();
             sidebar.classList.remove('open');
+            listToggle.setAttribute('aria-expanded', 'false');
         });
 
         sidebarTitle.addEventListener('click', (e) => {
             e.stopPropagation();
-            let html = `<button data-source="queue" class="${PlaybackState.activeSource === 'queue' ? 'active' : ''}">Queue (${PlaybackState.queue.length})</button>`;
+            let html = `<button type="button" data-source="queue" class="${PlaybackState.activeSource === 'queue' ? 'active' : ''}">Queue (${PlaybackState.queue.length})</button>`;
             Object.entries(PlaybackState.lists).forEach(([id, list]) => {
-                html += `<button data-source="list:${id}" class="${PlaybackState.activeSource === `list:${id}` ? 'active' : ''}">${escapeHTML(list.name)} (${list.items.length})</button>`;
+                html += `<button type="button" data-source="list:${escapeHTML(id)}" class="${PlaybackState.activeSource === `list:${id}` ? 'active' : ''}">${escapeHTML(list.name)} (${list.items.length})</button>`;
             });
             sidebarSourceMenu.innerHTML = html;
             sidebarSourceMenu.classList.toggle('open');
@@ -3805,7 +4356,10 @@ if (window.location.pathname.startsWith('/embed/')) {
             if (!button || button.disabled) return;
             const action = button.dataset.action;
             if (action === 'sort') {
-                await Promise.all(PlaybackState.getActiveItems().map(fetchVideoTitle));
+                await fetchTitlesInBatches(PlaybackState.getActiveItems(), {
+                    onTitle: (videoId, title) => { titleCache[videoId] = title; },
+                    shouldContinue: () => !pipWindow.closed
+                });
                 await PlaybackState.sortActiveItems(button.dataset.sort);
             } else if (action === 'rename' && PlaybackState.activeSource?.startsWith('list:')) {
                 const listId = PlaybackState.activeSource.slice(5);
@@ -3851,34 +4405,6 @@ if (window.location.pathname.startsWith('/embed/')) {
         // Video title cache
         const titleCache = {};
 
-        // Fetch video title - first check stored titles, then oEmbed API
-        async function fetchVideoTitle(videoId) {
-            // Check local cache first
-            if (titleCache[videoId]) {
-                return titleCache[videoId];
-            }
-            // Check persistent storage
-            const storedTitle = PlaybackState.getVideoTitle(videoId);
-            if (storedTitle) {
-                titleCache[videoId] = storedTitle;
-                return storedTitle;
-            }
-            // Fetch from oEmbed API
-            try {
-                const response = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`);
-                if (response.ok) {
-                    const data = await response.json();
-                    titleCache[videoId] = data.title;
-                    // Save to persistent storage for future use
-                    PlaybackState.saveVideoTitle(videoId, data.title);
-                    return data.title;
-                }
-            } catch (e) {
-                console.warn('[Title] Failed to fetch title for:', videoId);
-            }
-            return videoId; // Fallback to video ID
-        }
-
         // Update sidebar content
         function updateSidebar() {
             doc.querySelectorAll('.pip-item-options-menu').forEach(menu => menu._closeItemMenu?.());
@@ -3899,7 +4425,7 @@ if (window.location.pathname.startsWith('/embed/')) {
                     titleCache[videoId] = cachedTitle; // Populate local cache
                 }
                 html += `
-                    <div class="pip-sidebar-item ${isActive ? 'active' : ''}" draggable="true" data-index="${index}" data-video-id="${videoId}">
+                    <div class="pip-sidebar-item ${isActive ? 'active' : ''}" role="button" tabindex="0" draggable="true" data-index="${index}" data-video-id="${videoId}">
                         <img class="pip-sidebar-thumb" src="${getThumbUrl(videoId)}" alt="">
                         <div class="pip-sidebar-info">
                             <span class="pip-sidebar-title" data-video-id="${escapeHTML(videoId)}">${escapeHTML(cachedTitle || 'Loading...')}</span>
@@ -3910,17 +4436,18 @@ if (window.location.pathname.startsWith('/embed/')) {
             });
             sidebarList.innerHTML = html;
 
-            // Fetch titles for items not in cache
-            items.forEach(async (videoId) => {
-                if (!titleCache[videoId]) {
-                    const title = await fetchVideoTitle(videoId);
-                    // Update the DOM element if it still exists
-                    const titleEl = sidebarList.querySelector(`.pip-sidebar-title[data-video-id="${videoId}"]`);
-                    if (titleEl) {
-                        titleEl.textContent = title;
+            // Fetch missing titles with bounded concurrency and batched storage writes
+            const missingIds = items.filter(videoId => !titleCache[videoId]);
+            if (missingIds.length && typeof fetchTitlesInBatches === 'function') {
+                fetchTitlesInBatches(missingIds, {
+                    shouldContinue: () => !pipWindow.closed,
+                    onTitle: (videoId, title) => {
+                        titleCache[videoId] = title;
+                        const titleEl = sidebarList.querySelector(`.pip-sidebar-title[data-video-id="${videoId}"]`);
+                        if (titleEl) titleEl.textContent = title;
                     }
-                }
-            });
+                });
+            }
 
             // Attach event listeners
             sidebarList.querySelectorAll('.pip-sidebar-item').forEach(item => {
@@ -3933,6 +4460,20 @@ if (window.location.pathname.startsWith('/embed/')) {
                     PlaybackState.commitPlayback();
                     navigateToVideo(videoId);
                     updateSidebar();
+                });
+                item.addEventListener('keydown', (e) => {
+                    if (e.target !== item) return;
+                    if (e.key === 'Enter') {
+                        e.preventDefault();
+                        item.click();
+                    } else if (e.key === ' ') {
+                        e.preventDefault();
+                    }
+                });
+                item.addEventListener('keyup', (e) => {
+                    if (e.target === item && e.key === ' ') {
+                        item.click();
+                    }
                 });
                 item.addEventListener('dragstart', (e) => {
                     item.classList.add('dragging');
@@ -4036,6 +4577,8 @@ if (window.location.pathname.startsWith('/embed/')) {
 
     // Strategy 3: Embedded Proxy
     function openEmbeddedProxy(videoId) {
+        closeOtherPreviewPlayers('embed');
+
         // Close YouTube's native mini player if active and start watching
         closeYouTubeMiniPlayer();
         startMiniPlayerWatcher();
@@ -4046,15 +4589,18 @@ if (window.location.pathname.startsWith('/embed/')) {
         const existingOverlay = document.querySelector('.yt-preview-embed-overlay');
 
         if (existingOverlay) {
-            // Reuse existing overlay: Just update the Iframe
+            // Reuse existing overlay: Just update the Iframe and sync controls
             const iframe = existingOverlay.querySelector('iframe');
             if (iframe) {
                 loadVideoWithoutReplacingFrame(iframe, videoId);
                 PlaybackState.currentVideoId = videoId;
+                existingOverlay._setPausedState?.(false);
                 updateEmbedControls(existingOverlay);
+                existingOverlay._updateEmbedSidebar?.();
                 return; // Done
             } else {
                 // Should not happen, but if iframe missing, remove and recreate
+                existingOverlay.dispatchEvent(new Event('yt-preview-cleanup'));
                 existingOverlay.remove();
             }
         }
@@ -4088,18 +4634,21 @@ if (window.location.pathname.startsWith('/embed/')) {
         });
 
         const closeBtn = document.createElement('button');
-        closeBtn.innerText = '×';
+        closeBtn.type = 'button';
+        closeBtn.textContent = '×';
+        closeBtn.title = 'Close preview';
+        closeBtn.setAttribute('aria-label', 'Close preview');
         Object.assign(closeBtn.style, {
             background: 'none', border: 'none', color: '#ccc', fontSize: '24px', cursor: 'pointer', padding: '0 8px'
         });
-        closeBtn.onclick = () => {
+        closeBtn.addEventListener('click', () => {
             overlay.dispatchEvent(new Event('yt-preview-cleanup'));
             overlay.remove();
             PlaybackState.isPlaying = false;
             PlaybackState.onStateChange = null;
             stopMiniPlayerWatcher(); // Stop watching for mini player
             console.log('[Embed] Overlay closed');
-        };
+        });
         header.appendChild(closeBtn);
         overlay.appendChild(header);
 
@@ -4122,6 +4671,7 @@ if (window.location.pathname.startsWith('/embed/')) {
         });
 
         content.innerHTML = `<iframe
+        title="YouTube Preview Player"
         src="${escapeHTML(embedSrc)}"
         style="width:100%; height:100%; border:none;"
         allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
@@ -4145,21 +4695,21 @@ if (window.location.pathname.startsWith('/embed/')) {
         sidebar.innerHTML = `
             <div class="embed-sidebar-header" style="padding:8px 10px;background:#252525;border-bottom:1px solid #333;font-size:11px;font-weight:600;color:#fff;display:flex;justify-content:space-between;align-items:center;gap:6px;">
                 <div class="embed-sidebar-source-wrap">
-                    <button class="embed-sidebar-title" title="Switch list">Playlist ▾</button>
+                    <button type="button" class="embed-sidebar-title" title="Switch list">Playlist ▾</button>
                     <div class="embed-sidebar-source-menu"></div>
                 </div>
                 <div class="embed-sidebar-menu-wrap">
-                    <button class="embed-sidebar-icon-btn embed-sidebar-menu-toggle" title="List options" aria-label="List options">${controlIcon('gear')}</button>
+                    <button type="button" class="embed-sidebar-icon-btn embed-sidebar-menu-toggle" title="List options" aria-label="List options">${controlIcon('gear')}</button>
                     <div class="embed-sidebar-menu">
-                        <button data-action="sort" data-sort="title-asc">Sort A–Z</button>
-                        <button data-action="sort" data-sort="title-desc">Sort Z–A</button>
+                        <button type="button" data-action="sort" data-sort="title-asc">Sort A–Z</button>
+                        <button type="button" data-action="sort" data-sort="title-desc">Sort Z–A</button>
                         <div class="embed-sidebar-menu-divider"></div>
-                        <button data-action="rename">Rename list</button>
-                        <button data-action="clear">Clear list</button>
-                        <button class="danger" data-action="delete">Delete list</button>
+                        <button type="button" data-action="rename">Rename list</button>
+                        <button type="button" data-action="clear">Clear list</button>
+                        <button type="button" class="danger" data-action="delete">Delete list</button>
                     </div>
                 </div>
-                <button class="embed-sidebar-close embed-sidebar-icon-btn" title="Close list" aria-label="Close list">${controlIcon('chevronRight')}</button>
+                <button type="button" class="embed-sidebar-close embed-sidebar-icon-btn" title="Close list" aria-label="Close list">${controlIcon('chevronRight')}</button>
             </div>
             <div class="embed-sidebar-list" style="flex:1;overflow-y:auto;overflow-x:hidden;"></div>
         `;
@@ -4184,21 +4734,20 @@ if (window.location.pathname.startsWith('/embed/')) {
 
         controlBar.innerHTML = `
             <div class="embed-bar-left" style="display:flex;align-items:center;gap:6px;">
-                <div class="embed-source-indicator" style="position:relative;cursor:pointer;background:rgba(255,255,255,0.1);padding:4px 8px;border-radius:4px;font-size:11px;color:#fff;">
+                <div class="embed-source-indicator" tabindex="0" aria-label="Switch playback source" style="position:relative;cursor:pointer;background:rgba(255,255,255,0.1);padding:4px 8px;border-radius:4px;font-size:11px;color:#fff;">
                     <span class="embed-source-name">${escapeHTML(PlaybackState.getActiveSourceName())}</span> ▼
-                    <div class="embed-source-dropdown" style="display:none;position:absolute;bottom:100%;left:0;margin-bottom:4px;background:rgba(28,28,28,0.95);border:1px solid rgba(255,255,255,0.2);border-radius:6px;min-width:140px;box-shadow:0 4px 12px rgba(0,0,0,0.6);max-height:200px;overflow-y:auto;">
-                    </div>
+                    <div class="embed-source-dropdown"></div>
                 </div>
-                <button class="embed-control-btn embed-list-toggle" title="Show playlist" aria-label="Show playlist">${controlIcon('list')}</button>
+                <button type="button" class="embed-control-btn embed-list-toggle" title="Show playlist" aria-label="Show playlist" aria-expanded="false">${controlIcon('list')}</button>
             </div>
             <div class="embed-bar-center" style="display:flex;align-items:center;gap:8px;">
-                <button class="embed-control-btn embed-prev" title="Previous" aria-label="Previous">${controlIcon('previous')}</button>
-                <button class="embed-control-btn embed-pause primary" title="Pause" aria-label="Pause">${controlIcon('pause')}</button>
-                <button class="embed-control-btn embed-next" title="Next" aria-label="Next">${controlIcon('next')}</button>
+                <button type="button" class="embed-control-btn embed-prev" title="Previous" aria-label="Previous">${controlIcon('previous')}</button>
+                <button type="button" class="embed-control-btn embed-pause primary" title="Pause" aria-label="Pause">${controlIcon('pause')}</button>
+                <button type="button" class="embed-control-btn embed-next" title="Next" aria-label="Next">${controlIcon('next')}</button>
             </div>
             <div class="embed-bar-right" style="display:flex;align-items:center;gap:6px;">
-                <button class="embed-control-btn embed-shuffle ${shuffleMode ? 'active' : ''}" title="Shuffle" aria-label="Shuffle">${controlIcon('shuffle')}</button>
-                <button class="embed-control-btn embed-repeat ${repeatMode ? 'active' : ''}" title="Repeat" aria-label="Repeat">${controlIcon('repeat')}</button>
+                <button type="button" class="embed-control-btn embed-shuffle ${shuffleMode ? 'active' : ''}" title="Shuffle" aria-label="Shuffle" aria-pressed="${shuffleMode}">${controlIcon('shuffle')}</button>
+                <button type="button" class="embed-control-btn embed-repeat ${repeatMode ? 'active' : ''}" title="Repeat" aria-label="Repeat" aria-pressed="${repeatMode}">${controlIcon('repeat')}</button>
                 <span class="embed-counter" style="font-size:11px;color:rgba(255,255,255,0.7);"></span>
             </div>
         `;
@@ -4209,11 +4758,16 @@ if (window.location.pathname.startsWith('/embed/')) {
         // Setup control bar events
         setupEmbedControls(overlay);
 
-        // Simple Drag Logic
+        // Drag logic (clears center transform, clamps to viewport, prevents iframe capture)
         let isDragging = false;
         let startX, startY, initialLeft, initialTop;
+        const setIframeDragBlock = (blocked) => {
+            const activeIframe = overlay.querySelector('iframe');
+            if (activeIframe) activeIframe.style.pointerEvents = blocked ? 'none' : '';
+        };
 
         header.addEventListener('mousedown', (e) => {
+            if (e.button !== 0 || e.target.closest('button')) return;
             isDragging = true;
             startX = e.clientX;
             startY = e.clientY;
@@ -4221,11 +4775,13 @@ if (window.location.pathname.startsWith('/embed/')) {
             initialLeft = rect.left;
             initialTop = rect.top;
 
-            // Reset to top/left positioning for dragging
+            // Reset transform and anchor to top/left so centered overlays don't jump
+            overlay.style.transform = 'none';
             overlay.style.right = 'auto';
             overlay.style.bottom = 'auto';
             overlay.style.left = initialLeft + 'px';
             overlay.style.top = initialTop + 'px';
+            setIframeDragBlock(true);
 
             e.preventDefault();
         });
@@ -4234,38 +4790,62 @@ if (window.location.pathname.startsWith('/embed/')) {
             if (!isDragging) return;
             const dx = e.clientX - startX;
             const dy = e.clientY - startY;
-            overlay.style.left = (initialLeft + dx) + 'px';
-            overlay.style.top = (initialTop + dy) + 'px';
+            const width = overlay.offsetWidth || 300;
+            const maxLeft = Math.max(0, window.innerWidth - Math.min(width, 120));
+            const minLeft = -Math.max(0, width - 120);
+            const maxTop = Math.max(0, window.innerHeight - 40);
+            const clampedLeft = Math.min(maxLeft, Math.max(minLeft, initialLeft + dx));
+            const clampedTop = Math.min(maxTop, Math.max(0, initialTop + dy));
+            overlay.style.left = clampedLeft + 'px';
+            overlay.style.top = clampedTop + 'px';
         };
 
-        const handleDragEnd = () => { isDragging = false; };
+        const handleDragEnd = () => {
+            if (!isDragging) return;
+            isDragging = false;
+            setIframeDragBlock(false);
+        };
         window.addEventListener('mousemove', handleDragMove);
         window.addEventListener('mouseup', handleDragEnd);
+        window.addEventListener('blur', handleDragEnd);
 
-        // Listen for video ended message from iframe
+        // Listen for playback events from iframe (auto-play next & play/pause sync)
         const handleEmbedMessage = (e) => {
             const activeIframe = overlay.querySelector('iframe');
-            if (e.source === activeIframe?.contentWindow && e.data && e.data.action === 'videoEnded') {
+            if (e.source !== activeIframe?.contentWindow || !e.data) return;
+            const expectedOrigin = getProxyOrigin(PlaybackState.currentVideoId);
+            if (expectedOrigin !== '*' && e.origin && e.origin !== expectedOrigin) return;
+
+            if (e.data.action === 'videoEnded') {
                 console.log('[Embed AutoPlay] Video ended, checking for next...');
                 const nextVideoId = PlaybackState.next();
                 if (nextVideoId) {
                     console.log('[Embed AutoPlay] Playing next video:', nextVideoId);
-                    const iframe = overlay.querySelector('iframe');
-                    if (iframe) {
-                        loadVideoWithoutReplacingFrame(iframe, nextVideoId);
-                        PlaybackState.currentVideoId = nextVideoId;
-                        updateEmbedControls(overlay);
-                    }
+                    loadVideoWithoutReplacingFrame(activeIframe, nextVideoId);
+                    PlaybackState.currentVideoId = nextVideoId;
+                    overlay._setPausedState?.(false);
+                    updateEmbedControls(overlay);
+                    overlay._updateEmbedSidebar?.();
                 } else {
+                    overlay._setPausedState?.(true);
                     console.log('[Embed AutoPlay] No more videos in queue/list');
                 }
+            } else if (e.data.action === 'playbackState') {
+                if (e.data.state === 'playing') overlay._setPausedState?.(false);
+                else if (e.data.state === 'paused') overlay._setPausedState?.(true);
             }
         };
         window.addEventListener('message', handleEmbedMessage);
         overlay.addEventListener('yt-preview-cleanup', () => {
+            handleDragEnd();
             window.removeEventListener('message', handleEmbedMessage);
             window.removeEventListener('mousemove', handleDragMove);
             window.removeEventListener('mouseup', handleDragEnd);
+            window.removeEventListener('blur', handleDragEnd);
+            document.querySelectorAll('.embed-item-options-menu').forEach(menu => {
+                menu._closeItemMenu?.();
+                if (menu.parentElement === document.body) menu.remove();
+            });
         }, { once: true });
     }
 
@@ -4290,44 +4870,74 @@ if (window.location.pathname.startsWith('/embed/')) {
         let isPaused = false;
         const embedTitleCache = {};
 
+        function setPausedState(paused) {
+            isPaused = Boolean(paused);
+            pauseBtn.innerHTML = controlIcon(isPaused ? 'play' : 'pause');
+            pauseBtn.title = isPaused ? 'Play' : 'Pause';
+            pauseBtn.setAttribute('aria-label', pauseBtn.title);
+        }
+        overlay._setPausedState = setPausedState;
+
         // Navigate to video helper
         function navigateToVideo(videoId) {
             const iframe = overlay.querySelector('iframe');
             if (iframe) {
+                setPausedState(false);
                 loadVideoWithoutReplacingFrame(iframe, videoId);
                 PlaybackState.currentVideoId = videoId;
             }
         }
 
-        // Show/hide dropdown on hover
+        // Show/hide dropdown with hoverable bridge, delayed close, and click toggle
+        let hoverOpenedAt = 0;
         sourceIndicator.addEventListener('mouseenter', () => {
-            updateSourceDropdown();
-            sourceDropdown.style.display = 'block';
+            if (!sourceDropdown.classList.contains('open')) {
+                updateSourceDropdown();
+                sourceDropdown.classList.add('open');
+                hoverOpenedAt = Date.now();
+            }
         });
-        sourceIndicator.addEventListener('mouseleave', () => {
-            sourceDropdown.style.display = 'none';
+        sourceIndicator.addEventListener('click', (e) => {
+            if (e.target.closest('.embed-source-dropdown')) return;
+            e.stopPropagation();
+            if (sourceDropdown.classList.contains('open') && Date.now() - hoverOpenedAt < 400) return;
+            if (!sourceDropdown.classList.contains('open')) updateSourceDropdown();
+            sourceDropdown.classList.toggle('open');
         });
+        sourceIndicator.addEventListener('keydown', (e) => {
+            if (e.target !== sourceIndicator) return;
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                if (!sourceDropdown.classList.contains('open')) updateSourceDropdown();
+                sourceDropdown.classList.toggle('open');
+            } else if (e.key === 'Escape') {
+                sourceDropdown.classList.remove('open');
+            }
+        });
+        setupDelayedMenuClose(sourceIndicator, sourceDropdown, 220);
 
         // Update source dropdown content
         function updateSourceDropdown() {
             const activeSource = PlaybackState.activeSource;
             const queueCount = PlaybackState.queue.length;
-            let html = `
+            let html = `<div class="embed-source-dropdown-inner">
                 <div class="embed-source-item" data-source="queue" style="padding:8px 12px;color:#fff;font-size:11px;cursor:pointer;display:flex;align-items:center;justify-content:space-between;${activeSource === 'queue' ? 'background:rgba(255,0,0,0.3);' : ''}">
                     <span>Queue ${queueCount > 0 ? `(${queueCount})` : ''}</span>
-                    ${queueCount > 0 ? `<button class="embed-clear-queue" style="background:none;border:none;color:rgba(255,255,255,0.6);cursor:pointer;font-size:10px;padding:2px 4px;" title="Clear queue">🗑</button>` : ''}
+                    ${queueCount > 0 ? `<button type="button" class="embed-clear-queue" style="background:none;border:none;color:rgba(255,255,255,0.6);cursor:pointer;font-size:10px;padding:2px 4px;" title="Clear queue" aria-label="Clear queue">🗑</button>` : ''}
                 </div>
             `;
             Object.keys(PlaybackState.lists).forEach(id => {
                 const list = PlaybackState.lists[id];
+                const safeId = escapeHTML(id);
                 const isActive = activeSource === `list:${id}`;
                 const isEmpty = list.items.length === 0;
                 html += `
-                    <div class="embed-source-item ${isEmpty ? 'disabled' : ''}" data-source="list:${id}" style="padding:8px 12px;color:#fff;font-size:11px;cursor:${isEmpty ? 'not-allowed' : 'pointer'};display:flex;align-items:center;gap:8px;${isActive ? 'background:rgba(255,0,0,0.3);' : ''}${isEmpty ? 'opacity:0.4;' : ''}">
+                    <div class="embed-source-item ${isEmpty ? 'disabled' : ''}" data-source="list:${safeId}" style="padding:8px 12px;color:#fff;font-size:11px;cursor:${isEmpty ? 'not-allowed' : 'pointer'};display:flex;align-items:center;gap:8px;${isActive ? 'background:rgba(255,0,0,0.3);' : ''}${isEmpty ? 'opacity:0.4;' : ''}">
                         ${escapeHTML(list.name)} ${isEmpty ? '(empty)' : `(${list.items.length})`}
                     </div>
                 `;
             });
+            html += '</div>';
             sourceDropdown.innerHTML = html;
 
             // Add click events
@@ -4338,13 +4948,12 @@ if (window.location.pathname.startsWith('/embed/')) {
                     }
                 });
                 item.addEventListener('mouseleave', () => {
-                    const isActive = item.dataset.source === PlaybackState.activeSource ||
-                        (item.dataset.source.startsWith('list:') && PlaybackState.activeSource === item.dataset.source);
+                    const isActive = item.dataset.source === PlaybackState.activeSource;
                     item.style.background = isActive ? 'rgba(255,0,0,0.3)' : '';
                 });
                 item.addEventListener('click', (e) => {
                     // Don't switch source if clicking clear queue button
-                    if (e.target.classList.contains('embed-clear-queue')) return;
+                    if (e.target.closest('.embed-clear-queue')) return;
                     if (item.classList.contains('disabled')) return;
                     const source = item.dataset.source;
                     PlaybackState.switchSource(source);
@@ -4354,19 +4963,16 @@ if (window.location.pathname.startsWith('/embed/')) {
                     }
                     updateEmbedControls(overlay);
                     updateEmbedSidebar();
-                    sourceDropdown.style.display = 'none';
+                    sourceDropdown.classList.remove('open');
                 });
             });
 
-            // Add clear queue handler
+            // Add clear queue handler (preserves active saved list if playing from a list)
             const clearQueueBtn = sourceDropdown.querySelector('.embed-clear-queue');
             if (clearQueueBtn) {
                 clearQueueBtn.addEventListener('click', (e) => {
                     e.stopPropagation();
-                    PlaybackState.queue = [];
-                    PlaybackState.currentIndex = -1;
-                    PlaybackState.currentVideoId = null;
-                    PlaybackState.commitPlayback();
+                    PlaybackState.clearQueue();
                     updateSourceDropdown();
                     updateEmbedControls(overlay);
                     updateEmbedSidebar();
@@ -4398,14 +5004,15 @@ if (window.location.pathname.startsWith('/embed/')) {
         pauseBtn.addEventListener('click', () => {
             const iframe = overlay.querySelector('iframe');
             if (iframe && iframe.contentWindow) {
-                isPaused = !isPaused;
-                iframe.contentWindow.postMessage(
-                    { action: isPaused ? 'pause' : 'play' },
-                    getProxyOrigin(PlaybackState.currentVideoId)
-                );
-                pauseBtn.innerHTML = controlIcon(isPaused ? 'play' : 'pause');
-                pauseBtn.title = isPaused ? 'Play' : 'Pause';
-                pauseBtn.setAttribute('aria-label', pauseBtn.title);
+                setPausedState(!isPaused);
+                try {
+                    iframe.contentWindow.postMessage(
+                        { action: isPaused ? 'pause' : 'play' },
+                        getProxyOrigin(PlaybackState.currentVideoId)
+                    );
+                } catch (err) {
+                    console.warn('[Embed Pause] postMessage failed:', err);
+                }
             }
         });
 
@@ -4415,6 +5022,7 @@ if (window.location.pathname.startsWith('/embed/')) {
             shuffleMode = !shuffleMode;
             shuffleBtn.classList.toggle('active', shuffleMode);
             shuffleBtn.style.opacity = shuffleMode ? '1' : '0.5';
+            shuffleBtn.setAttribute('aria-pressed', String(shuffleMode));
             saveLocalStateSafely({ shuffleMode });
             updateEmbedControls(overlay);
         });
@@ -4425,6 +5033,7 @@ if (window.location.pathname.startsWith('/embed/')) {
             repeatMode = !repeatMode;
             repeatBtn.classList.toggle('active', repeatMode);
             repeatBtn.style.opacity = repeatMode ? '1' : '0.5';
+            repeatBtn.setAttribute('aria-pressed', String(repeatMode));
             saveLocalStateSafely({ repeatMode });
             updateEmbedControls(overlay);
         });
@@ -4433,6 +5042,7 @@ if (window.location.pathname.startsWith('/embed/')) {
         listToggle.addEventListener('click', () => {
             const isOpen = sidebar.style.width !== '0px' && sidebar.style.width !== '';
             sidebar.style.width = isOpen ? '0' : '180px';
+            listToggle.setAttribute('aria-expanded', String(!isOpen));
             if (!isOpen) {
                 updateEmbedSidebar();
             }
@@ -4441,13 +5051,14 @@ if (window.location.pathname.startsWith('/embed/')) {
         // Sidebar close button
         sidebarClose.addEventListener('click', () => {
             sidebar.style.width = '0';
+            listToggle.setAttribute('aria-expanded', 'false');
         });
 
         sidebarTitle.addEventListener('click', (e) => {
             e.stopPropagation();
-            let html = `<button data-source="queue" class="${PlaybackState.activeSource === 'queue' ? 'active' : ''}">Queue (${PlaybackState.queue.length})</button>`;
+            let html = `<button type="button" data-source="queue" class="${PlaybackState.activeSource === 'queue' ? 'active' : ''}">Queue (${PlaybackState.queue.length})</button>`;
             Object.entries(PlaybackState.lists).forEach(([id, list]) => {
-                html += `<button data-source="list:${id}" class="${PlaybackState.activeSource === `list:${id}` ? 'active' : ''}">${escapeHTML(list.name)} (${list.items.length})</button>`;
+                html += `<button type="button" data-source="list:${escapeHTML(id)}" class="${PlaybackState.activeSource === `list:${id}` ? 'active' : ''}">${escapeHTML(list.name)} (${list.items.length})</button>`;
             });
             sidebarSourceMenu.innerHTML = html;
             sidebarSourceMenu.classList.toggle('open');
@@ -4484,7 +5095,10 @@ if (window.location.pathname.startsWith('/embed/')) {
             if (!button || button.disabled) return;
             const action = button.dataset.action;
             if (action === 'sort') {
-                await Promise.all(PlaybackState.getActiveItems().map(fetchEmbedVideoTitle));
+                await fetchTitlesInBatches(PlaybackState.getActiveItems(), {
+                    onTitle: (videoId, title) => { embedTitleCache[videoId] = title; },
+                    shouldContinue: () => overlay.isConnected
+                });
                 await PlaybackState.sortActiveItems(button.dataset.sort);
             } else if (action === 'rename' && PlaybackState.activeSource?.startsWith('list:')) {
                 const listId = PlaybackState.activeSource.slice(5);
@@ -4522,26 +5136,6 @@ if (window.location.pathname.startsWith('/embed/')) {
             updateEmbedControls(overlay);
         });
 
-        // Fetch video title helper
-        async function fetchEmbedVideoTitle(videoId) {
-            if (embedTitleCache[videoId]) return embedTitleCache[videoId];
-            const storedTitle = PlaybackState.getVideoTitle(videoId);
-            if (storedTitle) {
-                embedTitleCache[videoId] = storedTitle;
-                return storedTitle;
-            }
-            try {
-                const response = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`);
-                if (response.ok) {
-                    const data = await response.json();
-                    embedTitleCache[videoId] = data.title;
-                    PlaybackState.saveVideoTitle(videoId, data.title);
-                    return data.title;
-                }
-            } catch (e) { }
-            return videoId;
-        }
-
         // Update sidebar content
         function updateEmbedSidebar() {
             document.querySelectorAll('.embed-item-options-menu').forEach(menu => menu._closeItemMenu?.());
@@ -4559,7 +5153,7 @@ if (window.location.pathname.startsWith('/embed/')) {
                 const cachedTitle = embedTitleCache[videoId] || PlaybackState.getVideoTitle(videoId);
                 if (cachedTitle && !embedTitleCache[videoId]) embedTitleCache[videoId] = cachedTitle;
                 html += `
-                    <div class="embed-sidebar-item" draggable="true" data-index="${index}" data-video-id="${videoId}" style="display:flex;align-items:center;padding:6px 8px;gap:8px;cursor:pointer;border-bottom:1px solid #2a2a2a;${isActive ? 'background:rgba(255,0,0,0.2);' : ''}">
+                    <div class="embed-sidebar-item ${isActive ? 'active' : ''}" role="button" tabindex="0" draggable="true" data-index="${index}" data-video-id="${videoId}">
                         <img src="https://i.ytimg.com/vi/${videoId}/mqdefault.jpg" style="width:50px;height:28px;background:#333;border-radius:3px;flex-shrink:0;object-fit:cover;" alt="">
                         <span class="embed-sidebar-title" data-video-id="${escapeHTML(videoId)}" style="flex:1;font-size:10px;color:#fff;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.3;">${escapeHTML(cachedTitle || 'Loading...')}</span>
                         ${buildItemOptionsMenu('embed', index, items.length)}
@@ -4568,14 +5162,18 @@ if (window.location.pathname.startsWith('/embed/')) {
             });
             sidebarList.innerHTML = html;
 
-            // Fetch titles for items not in cache
-            items.forEach(async (videoId) => {
-                if (!embedTitleCache[videoId]) {
-                    const title = await fetchEmbedVideoTitle(videoId);
-                    const titleEl = sidebarList.querySelector(`.embed-sidebar-title[data-video-id="${videoId}"]`);
-                    if (titleEl) titleEl.textContent = title;
-                }
-            });
+            // Fetch missing titles with bounded concurrency and batched storage writes
+            const missingIds = items.filter(videoId => !embedTitleCache[videoId]);
+            if (missingIds.length) {
+                fetchTitlesInBatches(missingIds, {
+                    shouldContinue: () => overlay.isConnected,
+                    onTitle: (videoId, title) => {
+                        embedTitleCache[videoId] = title;
+                        const titleEl = sidebarList.querySelector(`.embed-sidebar-title[data-video-id="${videoId}"]`);
+                        if (titleEl) titleEl.textContent = title;
+                    }
+                });
+            }
 
             // Attach click events
             sidebarList.querySelectorAll('.embed-sidebar-item').forEach(item => {
@@ -4590,14 +5188,19 @@ if (window.location.pathname.startsWith('/embed/')) {
                     updateEmbedControls(overlay);
                     updateEmbedSidebar();
                 });
-                item.addEventListener('mouseenter', () => {
-                    if (!item.style.background.includes('rgba(255, 0, 0')) {
-                        item.style.background = 'rgba(255,255,255,0.1)';
+                item.addEventListener('keydown', (e) => {
+                    if (e.target !== item) return;
+                    if (e.key === 'Enter') {
+                        e.preventDefault();
+                        item.click();
+                    } else if (e.key === ' ') {
+                        e.preventDefault();
                     }
                 });
-                item.addEventListener('mouseleave', () => {
-                    const isActive = parseInt(item.dataset.index) === PlaybackState.currentIndex;
-                    item.style.background = isActive ? 'rgba(255,0,0,0.2)' : '';
+                item.addEventListener('keyup', (e) => {
+                    if (e.target === item && e.key === ' ') {
+                        item.click();
+                    }
                 });
                 item.addEventListener('dragstart', (e) => {
                     item.classList.add('dragging');
@@ -4633,9 +5236,14 @@ if (window.location.pathname.startsWith('/embed/')) {
             });
 
             // Scroll active into view
-            const activeItem = sidebarList.querySelector('.embed-sidebar-item[style*="rgba(255, 0, 0"]');
+            const activeItem = sidebarList.querySelector('.embed-sidebar-item.active');
             if (activeItem) activeItem.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
         }
+        overlay._updateEmbedSidebar = () => {
+            if (sidebar.style.width !== '0px' && sidebar.style.width !== '') {
+                updateEmbedSidebar();
+            }
+        };
 
         // Remove item from source
         async function removeFromEmbedSource(index) {
@@ -4730,10 +5338,12 @@ if (window.location.pathname.startsWith('/embed/')) {
         if (shuffleBtn) {
             shuffleBtn.style.opacity = shuffleMode ? '1' : '0.5';
             shuffleBtn.classList.toggle('active', shuffleMode);
+            shuffleBtn.setAttribute('aria-pressed', String(Boolean(shuffleMode)));
         }
         if (repeatBtn) {
             repeatBtn.style.opacity = repeatMode ? '1' : '0.5';
             repeatBtn.classList.toggle('active', repeatMode);
+            repeatBtn.setAttribute('aria-pressed', String(Boolean(repeatMode)));
         }
     }
 
@@ -4784,9 +5394,8 @@ if (window.location.pathname.startsWith('/embed/')) {
         const header = playlistPanel.querySelector('#header-contents, #header');
         if (!header) return;
 
-        // Get playlist info
-        const playlistTitleEl = playlistPanel.querySelector('#playlist-title, .title');
-        const playlistName = playlistTitleEl?.textContent?.trim() || 'YouTube Playlist';
+        // Read the current playlist name dynamically so SPA playlist changes stay accurate
+        const getPlaylistName = () => playlistPanel.querySelector('#playlist-title, .title')?.textContent?.trim() || 'YouTube Playlist';
 
         // Count videos
         const videoItems = playlistPanel.querySelectorAll('ytd-playlist-panel-video-renderer');
@@ -4815,7 +5424,7 @@ if (window.location.pathname.startsWith('/embed/')) {
                 listsHTML = `<div class="yt-preview-dropdown-divider"></div>
                     <div class="yt-preview-dropdown-header">Add to list</div>`;
                 for (const id of listIds) {
-                    listsHTML += `<button class="yt-preview-dropdown-item" data-action="add-to-list" data-list-id="${id}">
+                    listsHTML += `<button type="button" class="yt-preview-dropdown-item" data-action="add-to-list" data-list-id="${escapeHTML(id)}">
                         + ${escapeHTML(lists[id].name)}
                     </button>`;
                 }
@@ -4824,7 +5433,7 @@ if (window.location.pathname.startsWith('/embed/')) {
         }
 
         btnContainer.innerHTML = `
-            <button class="yt-preview-import-btn primary" id="yt-import-preview-btn" style="
+            <button type="button" class="yt-preview-import-btn primary" aria-expanded="false" style="
                 flex: 1;
                 background: rgba(255, 0, 0, 0.3);
                 border: 1px solid rgba(255, 0, 0, 0.4);
@@ -4856,7 +5465,7 @@ if (window.location.pathname.startsWith('/embed/')) {
                 max-height: 300px;
                 overflow-y: auto;
             ">
-                <button class="yt-preview-dropdown-item" data-action="add-queue" style="
+                <button type="button" class="yt-preview-dropdown-item" data-action="add-queue" style="
                     display: block;
                     width: 100%;
                     padding: 8px 16px;
@@ -4869,7 +5478,7 @@ if (window.location.pathname.startsWith('/embed/')) {
                 ">
                     + Add to queue
                 </button>
-                <button class="yt-preview-dropdown-item" data-action="create-new" style="
+                <button type="button" class="yt-preview-dropdown-item" data-action="create-new" style="
                     display: block;
                     width: 100%;
                     padding: 8px 16px;
@@ -4886,7 +5495,7 @@ if (window.location.pathname.startsWith('/embed/')) {
             </div>
         `;
 
-        const previewBtn = btnContainer.querySelector('#yt-import-preview-btn');
+        const previewBtn = btnContainer.querySelector('.yt-preview-import-btn');
         const dropdown = btnContainer.querySelector('.yt-preview-import-dropdown');
 
         // Toggle dropdown on button click
@@ -4895,18 +5504,11 @@ if (window.location.pathname.startsWith('/embed/')) {
             e.preventDefault();
             const isVisible = dropdown.style.display === 'block';
             dropdown.style.display = isVisible ? 'none' : 'block';
+            previewBtn.setAttribute('aria-expanded', String(!isVisible));
             // Refresh lists when opening
             if (!isVisible) {
-                const listsContainer = dropdown.querySelector('.yt-preview-dropdown-header')?.parentElement;
-                if (listsContainer) {
-                    // Remove old list items
-                    dropdown.querySelectorAll('[data-action="add-to-list"]').forEach(el => el.remove());
-                    const dividers = dropdown.querySelectorAll('.yt-preview-dropdown-divider');
-                    if (dividers.length > 0) dividers[dividers.length - 1]?.remove();
-                    const headers = dropdown.querySelectorAll('.yt-preview-dropdown-header');
-                    if (headers.length > 0) headers[headers.length - 1]?.remove();
-                }
-                // Add fresh lists
+                dropdown.querySelectorAll('[data-action="add-to-list"]').forEach(el => el.remove());
+                dropdown.querySelectorAll('.yt-preview-dropdown-divider, .yt-preview-dropdown-header').forEach(el => el.remove());
                 dropdown.insertAdjacentHTML('beforeend', buildImportListsHTML());
             }
         });
@@ -4921,12 +5523,18 @@ if (window.location.pathname.startsWith('/embed/')) {
             previewBtn.style.background = 'rgba(255, 0, 0, 0.3)';
         });
 
-        // Close dropdown when clicking outside
-        document.addEventListener('click', (e) => {
+        // Close dropdown when clicking outside (self-cleans if panel is removed on SPA nav)
+        const handleOutsideImportClick = (e) => {
+            if (!btnContainer.isConnected) {
+                document.removeEventListener('click', handleOutsideImportClick);
+                return;
+            }
             if (!btnContainer.contains(e.target)) {
                 dropdown.style.display = 'none';
+                previewBtn.setAttribute('aria-expanded', 'false');
             }
-        });
+        };
+        document.addEventListener('click', handleOutsideImportClick);
 
         // Stop propagation on container level
         btnContainer.addEventListener('mousedown', (e) => {
@@ -4943,6 +5551,7 @@ if (window.location.pathname.startsWith('/embed/')) {
 
             const action = item.dataset.action;
             dropdown.style.display = 'none';
+            previewBtn.setAttribute('aria-expanded', 'false');
 
             // Get all videos from the playlist panel
             const videos = getPlaylistPanelVideos(playlistPanel);
@@ -4951,43 +5560,36 @@ if (window.location.pathname.startsWith('/embed/')) {
                 return;
             }
 
-            // Save all video titles
-            for (const v of videos) {
-                if (v.title) {
-                    PlaybackState.saveVideoTitle(v.videoId, v.title);
-                }
-            }
-
             switch (action) {
-                case 'add-queue':
-                    for (const v of videos) {
-                        PlaybackState.queueAppend(v.videoId);
-                    }
-                    showNotification(`Added ${videos.length} videos to queue`);
+                case 'add-queue': {
+                    const added = PlaybackState.queueAppendMany(videos);
+                    showNotification(added ? `Added ${added} video${added === 1 ? '' : 's'} to queue`
+                        : 'All playlist videos are already in the queue.');
                     break;
+                }
 
-                case 'create-new':
-                    const newListId = await PlaybackState.createList(playlistName);
-                    for (const v of videos) {
-                        await PlaybackState.listAppend(newListId, v.videoId);
-                    }
-                    PlaybackState.switchSource(`list:${newListId}`);
-                    showNotification(`Created "${playlistName}" with ${videos.length} videos`);
+                case 'create-new': {
+                    const playlistName = getPlaylistName();
+                    const { id: newListId, added } = await PlaybackState.createListWithVideos(playlistName, videos);
+                    if (!PlaybackState.isPlaying) PlaybackState.switchSource(`list:${newListId}`);
+                    showNotification(`Created "${playlistName}" with ${added} video${added === 1 ? '' : 's'}`);
                     refreshAllDropdowns();
                     break;
+                }
 
-                case 'add-to-list':
+                case 'add-to-list': {
                     const listId = item.dataset.listId;
-                    if (listId && PlaybackState.lists[listId]) {
-                        for (const v of videos) {
-                            await PlaybackState.listAppend(listId, v.videoId);
-                        }
-                        showNotification(`Added ${videos.length} videos to ${PlaybackState.lists[listId].name}`);
+                    const targetList = listId && PlaybackState.lists[listId];
+                    if (targetList) {
+                        const added = await PlaybackState.listAppendMany(listId, videos);
+                        showNotification(added ? `Added ${added} video${added === 1 ? '' : 's'} to ${targetList.name}`
+                            : `All playlist videos are already in ${targetList.name}.`);
+                    } else {
+                        showNotification('List no longer exists.');
                     }
                     break;
+                }
             }
-
-            PlaybackState.notifyChange();
         });
 
         // Add hover effect to dropdown items
@@ -5006,7 +5608,7 @@ if (window.location.pathname.startsWith('/embed/')) {
 
         // Insert after header
         header.insertAdjacentElement('afterend', btnContainer);
-        console.log('[Playlist Panel] Injected import buttons for:', playlistName, '(' + videoCount + ' videos)');
+        console.log('[Playlist Panel] Injected import buttons for:', getPlaylistName(), '(' + videoCount + ' videos)');
     }
 
     // Get all videos from the playlist panel
@@ -5046,61 +5648,74 @@ if (window.location.pathname.startsWith('/embed/')) {
         }
     }
 
+    function applyIncomingPlaybackSelection(videoId, source, rawIndex) {
+        if (source === 'queue') {
+            PlaybackState.activeSource = 'queue';
+        } else if (typeof source === 'string' && source.startsWith('list:') && PlaybackState.lists[source.slice(5)]) {
+            PlaybackState.activeSource = source;
+        }
+        const items = PlaybackState.getActiveItems();
+        if (items.length > 0) {
+            const parsedIndex = Number.isInteger(rawIndex) ? rawIndex : 0;
+            const resolvedIndex = items[parsedIndex] === videoId ? parsedIndex : items.indexOf(videoId);
+            PlaybackState.currentIndex = resolvedIndex >= 0
+                ? resolvedIndex
+                : Math.min(Math.max(parsedIndex, 0), items.length - 1);
+        } else {
+            PlaybackState.currentIndex = -1;
+        }
+        PlaybackState.currentVideoId = videoId;
+        PlaybackState.isPlaying = true;
+        PlaybackState.commitPlayback();
+    }
+
     // Listen for messages from popup to open preview
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-        if (message.action === 'openPreview') {
-            playbackReady.then(() => {
-                const { videoId, source, index } = message;
-
-                if (source === 'queue') {
-                    PlaybackState.activeSource = 'queue';
-                    PlaybackState.currentIndex = index;
-                } else if (source && source.startsWith('list:')) {
-                    PlaybackState.activeSource = source;
-                    PlaybackState.currentIndex = index;
-                }
-
-                PlaybackState.currentVideoId = videoId;
-                PlaybackState.isPlaying = true;
-                PlaybackState.commitPlayback();
-
-                openPreviewWithStrategy(videoId);
-
-                sendResponse({ success: true });
-            }).catch(error => sendResponse({ success: false, error: error.message }));
+        if (message?.action === 'zenClosed' && message.tabId === zenTabId) {
+            zenTabId = null;
+            PlaybackState.isPlaying = false;
+            stopMiniPlayerWatcher();
+            return;
         }
+        if (message?.action !== 'openPreview') return;
+        (async () => {
+            try {
+                await Promise.all([playbackReady, settingsReady]);
+                const { videoId, source, index } = message;
+                if (!VALID_VIDEO_ID_RE.test(videoId || '')) {
+                    sendResponse({ success: false, error: 'Invalid video ID' });
+                    return;
+                }
+                applyIncomingPlaybackSelection(videoId, source, index);
+                openPreviewWithStrategy(videoId);
+                sendResponse({ success: true });
+            } catch (error) {
+                sendResponse({ success: false, error: error.message });
+            }
+        })();
         return true;
     });
 
     // Check for auto-open from popup button
     const autoOpenParams = new URLSearchParams(window.location.search);
     const autoOpenVideoId = autoOpenParams.get('ytPreviewAutoOpen');
-    if (autoOpenVideoId) {
-        const source = decodeURIComponent(autoOpenParams.get('source') || 'queue');
-        const index = parseInt(autoOpenParams.get('index') || '0', 10);
+    if (autoOpenVideoId && VALID_VIDEO_ID_RE.test(autoOpenVideoId)) {
+        const source = autoOpenParams.get('source') || 'queue';
+        const parsedIndex = Number.parseInt(autoOpenParams.get('index') || '0', 10);
+        const index = Number.isInteger(parsedIndex) ? parsedIndex : 0;
 
-        // Wait for page to be ready, then open preview
+        // Clean only our extension query parameters without losing unrelated ones
+        const cleanedUrl = new URL(window.location.href);
+        cleanedUrl.searchParams.delete('ytPreviewAutoOpen');
+        cleanedUrl.searchParams.delete('source');
+        cleanedUrl.searchParams.delete('index');
+        window.history.replaceState({}, '', cleanedUrl.pathname + cleanedUrl.search + cleanedUrl.hash);
+
+        // Wait for page, settings, and state to be ready, then open preview
         setTimeout(async () => {
-            await playbackReady;
-            // Set the playback state
-            if (source === 'queue') {
-                PlaybackState.activeSource = 'queue';
-                PlaybackState.currentIndex = index;
-            } else if (source && source.startsWith('list:')) {
-                PlaybackState.activeSource = source;
-                PlaybackState.currentIndex = index;
-            }
-
-            PlaybackState.currentVideoId = autoOpenVideoId;
-            PlaybackState.isPlaying = true;
-            PlaybackState.commitPlayback();
-
-            // Open using configured strategy
+            await Promise.all([playbackReady, settingsReady]);
+            applyIncomingPlaybackSelection(autoOpenVideoId, source, index);
             openPreviewWithStrategy(autoOpenVideoId);
-
-            // Clean URL without reloading
-            const cleanUrl = window.location.origin + window.location.pathname;
-            window.history.replaceState({}, '', cleanUrl);
-        }, 1500);
+        }, 1200);
     }
 }

@@ -51,8 +51,45 @@ test('a pause before Ready cues the initial video without starting playback', ()
     assert.deepEqual(h.calls, [['cue', A]]);
 });
 
+test('PiP commands reach the host from the YouTube opener, including navigation', () => {
+    const h = hostHarness();
+    const opener = {};
+    h.context.window.parent.opener = opener;
+    h.ready();
+    const start = h.calls.length;
+    h.message({ action: 'pause' }, undefined, opener);
+    h.message({ action: 'loadVideo', videoId: B }, undefined, opener);
+    h.message({ action: 'pause' }, undefined, {});
+    h.message({ action: 'pause' }, 'https://example.org', opener);
+    assert.deepEqual(h.calls.slice(start), [['pause'], ['load', B]]);
+});
+
 test('an API load failure keeps the recovery link current as new video commands arrive', () => {
     const h = hostHarness(); h.context.tag.onerror();
     h.message({ action: 'loadVideo', videoId: B });
     assert.ok(h.document.getElementById('player-error').innerHTML.includes(`watch?v=${B}`));
+});
+
+test('about:blank referrer falls back to wildcard targetOrigin instead of opaque "null"', () => {
+    const h = hostHarness();
+    const posted = [];
+    h.document.referrer = 'about:blank';
+    h.context.window.parent.postMessage = (payload, origin) => posted.push({ payload: { ...payload }, origin });
+    h.context.onPlayerStateChange({ data: 0 });
+    h.context.onPlayerStateChange({ data: 1 });
+    h.context.onPlayerStateChange({ data: 2 });
+    assert.deepEqual(posted, [
+        { payload: { action: 'videoEnded' }, origin: '*' },
+        { payload: { action: 'playbackState', state: 'playing' }, origin: '*' },
+        { payload: { action: 'playbackState', state: 'paused' }, origin: '*' }
+    ]);
+});
+
+test('valid YouTube referrer scopes postMessage targetOrigin to YouTube', () => {
+    const h = hostHarness();
+    const posted = [];
+    h.document.referrer = 'https://www.youtube.com/watch?v=AAAAAAAAAAA';
+    h.context.window.parent.postMessage = (payload, origin) => posted.push({ payload: { ...payload }, origin });
+    h.context.onPlayerStateChange({ data: 0 });
+    assert.deepEqual(posted, [{ payload: { action: 'videoEnded' }, origin: 'https://www.youtube.com' }]);
 });

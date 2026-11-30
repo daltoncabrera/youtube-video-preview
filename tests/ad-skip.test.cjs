@@ -414,3 +414,31 @@ for (const completion of ['skip', 'ended']) {
         assert.equal(h.document.video.muted, false);
     });
 }
+
+test('skip button with opacity: 0 or visibility: hidden is not clicked', () => {
+    const h = adHarness();
+    const invisible = h.skipButton();
+    const visible = h.skipButton();
+    h.document.buttons = [invisible, visible];
+    const styles = new Map([[invisible, { visibility: 'hidden', opacity: '1' }], [visible, { visibility: 'visible', opacity: '1' }]]);
+    // Verify with computed styles in an isolated context
+    let tick;
+    const player = { classList: { contains: () => true } };
+    const doc = {
+        video: new Video(1.5, false), documentElement: {},
+        querySelector: s => s === 'video' ? doc.video : player,
+        querySelectorAll: s => s.includes('.ytp-ad-skip-button') ? [invisible, visible] : [],
+        addEventListener() {}, removeEventListener() {}
+    };
+    const ctx = vm.createContext({
+        document: doc,
+        window: { location: { pathname: '/embed/AAAAAAAAAAA' }, addEventListener() {}, getComputedStyle: el => styles.get(el) },
+        console, setInterval: fn => { tick = fn; return 1; }, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
+        MutationObserver: class { observe() {} disconnect() {} },
+        chrome: { storage: { local: { get: (_, cb) => cb({ autoSkip: true }) }, onChanged: { addListener() {} } } }
+    });
+    vm.runInContext(read('youtube_preview_popup/content.js'), ctx);
+    tick();
+    assert.equal(invisible.clicks, 0);
+    assert.equal(visible.clicks, 1);
+});

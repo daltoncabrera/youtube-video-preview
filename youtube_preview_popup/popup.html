@@ -4,195 +4,129 @@
 <head>
     <meta charset="UTF-8">
     <title>YouTube Preview Settings</title>
-    <style>
-        body {
-            width: 300px;
-            font-family: Arial, sans-serif;
-            padding: 15px;
-            background-color: #202020;
-            color: #fff;
-        }
-
-        h2 {
-            margin-top: 0;
-            font-size: 16px;
-            border-bottom: 1px solid #333;
-            padding-bottom: 10px;
-        }
-
-        .option-group {
-            margin-bottom: 15px;
-        }
-
-        .radio-label {
-            display: block;
-            margin-bottom: 8px;
-            cursor: pointer;
-        }
-
-        .radio-label input {
-            margin-right: 8px;
-        }
-
-        .sub-option {
-            margin-left: 25px;
-            margin-top: 5px;
-            display: none;
-        }
-
-        .sub-option.visible {
-            display: block;
-        }
-
-        input[type="text"] {
-            width: 100%;
-            padding: 5px;
-            box-sizing: border-box;
-            background: #333;
-            border: 1px solid #555;
-            color: #fff;
-            border-radius: 3px;
-            margin-top: 5px;
-        }
-
-        #save-status {
-            color: #4CAF50;
-            font-size: 12px;
-            margin-top: 10px;
-            height: 15px;
-        }
-
-        .info {
-            font-size: 11px;
-            color: #aaa;
-            margin-top: 2px;
-        }
-    </style>
+    <link rel="stylesheet" href="popup.css">
 </head>
 
 <body>
-    <h2>YouTube Preview</h2>
+    <main>
+        <header class="popup-header">
+            <h1>YouTube Preview</h1>
+            <p id="queue-summary" class="queue-summary"></p>
+        </header>
 
-    <button id="open-preview-btn" style="
-        width: 100%;
-        padding: 12px;
-        margin-bottom: 15px;
-        background: #cc0000;
-        border: none;
-        border-radius: 4px;
-        color: white;
-        font-size: 14px;
-        font-weight: bold;
-        cursor: pointer;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        gap: 8px;
-    ">
-        <span style="font-size: 10px;">&#9654;</span> Open Preview
-    </button>
+        <button type="button" id="open-preview-btn" class="primary-btn">
+            <span class="play-glyph" aria-hidden="true">&#9654;</span> Open Preview
+        </button>
 
-    <div class="option-group">
-        <label for="btn-pos" style="display: block; margin-bottom: 5px;">Button Position:</label>
-        <select id="btn-pos"
-            style="width: 100%; padding: 5px; background: #333; color: white; border: 1px solid #555; margin-bottom: 15px;">
-            <option value="top-left">Top Left (Default)</option>
-            <option value="top-right">Top Right</option>
-            <option value="center">Center</option>
-        </select>
-    </div>
-
-    <div class="option-group">
-        <label class="radio-label" style="display:flex; align-items:center;">
-            <input type="checkbox" id="auto-skip">
-            Auto-Skip Ads
-        </label>
-        <div class="info" style="margin-left: 25px;">Automatically skips or speeds up ads.</div>
-    </div>
-
-    <div class="option-group">
-        <label class="radio-label" style="display:flex; align-items:center;">
-            <input type="checkbox" id="repeat-mode">
-            Repeat
-        </label>
-        <div class="info" style="margin-left: 25px;">Loop playlist when it ends.</div>
-    </div>
-
-    <div class="option-group">
-        <label class="radio-label" style="display:flex; align-items:center;">
-            <input type="checkbox" id="shuffle-mode">
-            Shuffle
-        </label>
-        <div class="info" style="margin-left: 25px;">Play videos in random order.</div>
-    </div>
-
-    <div class="option-group">
-        <label class="radio-label" style="display:flex; align-items:center;">
-            <input type="checkbox" id="clear-queue-on-pip-close">
-            Clear queue when PiP closes
-        </label>
-        <div class="info" style="margin-left: 25px;">Off by default. Saved playlists are kept.</div>
-    </div>
-
-    <div class="option-group">
-        <label class="radio-label" style="display:flex; align-items:center;">
-            <input type="checkbox" id="restore-preview-prompt">
-            Ask to restore Preview after reload
-        </label>
-        <div class="info" style="margin-left: 25px;">Show the restore prompt when PiP closes because YouTube reloads.</div>
-    </div>
-
-    <div class="option-group">
-        <label class="radio-label">
-            <input type="radio" name="strategy" value="pip" checked>
-            Always on Top (Picture-in-Picture)
-        </label>
-        <div class="info" style="margin-left: 25px;">Native floating window. Always visible. Best experience.</div>
-    </div>
-
-    <div class="option-group">
-        <label class="radio-label">
-            <input type="radio" name="strategy" value="zen">
-            Zen Popup Window
-        </label>
-        <div class="info" style="margin-left: 25px;">Opens a clean Native Window. 100% Reliability.</div>
-    </div>
-
-    <div class="option-group">
-        <label class="radio-label">
-            <input type="radio" name="strategy" value="embed">
-            Embedded Proxy Player
-        </label>
-        <div class="info" style="margin-left: 25px;">Injects into page. Requires valid proxy to bypass blocks.</div>
-
-        <div class="option-group" style="margin-left: 25px; margin-top: 15px;">
-            <label for="proxy-url">Custom Proxy URL:</label>
-            <input type="text" id="proxy-url" placeholder="https://daltoncabrera.github.io/youtube-video-preview">
-        </div>
-
-        <div id="embed-settings" class="sub-option visible">
-            <!-- Size and Position only relevant for Embedded Mode -->
-            <label for="def-size" style="margin-top: 10px; display: block;">Default Size:</label>
-            <select id="def-size"
-                style="width: 100%; padding: 5px; background: #333; color: white; border: 1px solid #555;">
-                <option value="small">Small (480x270)</option>
-                <option value="medium" selected>Medium (640x360)</option>
-                <option value="large">Large (854x480)</option>
-            </select>
-
-            <label for="def-pos" style="margin-top: 10px; display: block;">Default Position:</label>
-            <select id="def-pos"
-                style="width: 100%; padding: 5px; background: #333; color: white; border: 1px solid #555;">
-                <option value="top-left">Top Left</option>
+        <div class="option-group">
+            <label for="btn-pos" class="field-label">Button Position</label>
+            <select id="btn-pos">
+                <option value="top-left">Top Left (Default)</option>
                 <option value="top-right">Top Right</option>
                 <option value="center">Center</option>
                 <option value="bottom-left">Bottom Left</option>
-                <option value="bottom-right" selected>Bottom Right</option>
+                <option value="bottom-right">Bottom Right</option>
             </select>
         </div>
-    </div>
 
-    <div id="save-status" role="status" aria-live="polite"></div>
+        <div class="option-group">
+            <label for="auto-skip" class="control-label">
+                <input type="checkbox" id="auto-skip" aria-describedby="auto-skip-info">
+                <span>Auto-Skip Ads</span>
+            </label>
+            <div id="auto-skip-info" class="info">Automatically skips or speeds up ads.</div>
+        </div>
+
+        <div class="option-group">
+            <label for="repeat-mode" class="control-label">
+                <input type="checkbox" id="repeat-mode" aria-describedby="repeat-info">
+                <span>Repeat</span>
+            </label>
+            <div id="repeat-info" class="info">Loop playlist when it ends.</div>
+        </div>
+
+        <div class="option-group">
+            <label for="shuffle-mode" class="control-label">
+                <input type="checkbox" id="shuffle-mode" aria-describedby="shuffle-info">
+                <span>Shuffle</span>
+            </label>
+            <div id="shuffle-info" class="info">Play videos in random order.</div>
+        </div>
+
+        <div class="option-group">
+            <label for="clear-queue-on-pip-close" class="control-label">
+                <input type="checkbox" id="clear-queue-on-pip-close" aria-describedby="clear-queue-info">
+                <span>Clear queue when PiP closes</span>
+            </label>
+            <div id="clear-queue-info" class="info">Off by default. Saved playlists are kept.</div>
+        </div>
+
+        <div class="option-group">
+            <label for="restore-preview-prompt" class="control-label">
+                <input type="checkbox" id="restore-preview-prompt" aria-describedby="restore-prompt-info">
+                <span>Ask to restore Preview after reload</span>
+            </label>
+            <div id="restore-prompt-info" class="info">Show the restore prompt when PiP closes because YouTube reloads.</div>
+        </div>
+
+        <fieldset class="strategy-group">
+            <legend>Playback Mode</legend>
+
+            <div class="option-group">
+                <label for="strategy-pip" class="control-label">
+                    <input type="radio" id="strategy-pip" name="strategy" value="pip" checked aria-describedby="strategy-pip-info">
+                    <span>Always on Top (Picture-in-Picture)</span>
+                </label>
+                <div id="strategy-pip-info" class="info">Native floating window. Always visible. Best experience.</div>
+            </div>
+
+            <div class="option-group">
+                <label for="strategy-zen" class="control-label">
+                    <input type="radio" id="strategy-zen" name="strategy" value="zen" aria-describedby="strategy-zen-info">
+                    <span>Zen Popup Window</span>
+                </label>
+                <div id="strategy-zen-info" class="info">Opens a clean native YouTube window.</div>
+            </div>
+
+            <div class="option-group">
+                <label for="strategy-embed" class="control-label">
+                    <input type="radio" id="strategy-embed" name="strategy" value="embed" aria-describedby="strategy-embed-info">
+                    <span>Embedded Proxy Player</span>
+                </label>
+                <div id="strategy-embed-info" class="info">Floating overlay inside the YouTube tab.</div>
+            </div>
+
+            <div id="embed-settings" class="sub-option visible">
+                <div class="option-group">
+                    <label for="def-size" class="field-label">Default Size (PiP &amp; Embedded)</label>
+                    <select id="def-size">
+                        <option value="small">Small (480x270)</option>
+                        <option value="medium" selected>Medium (640x360)</option>
+                        <option value="large">Large (854x480)</option>
+                    </select>
+                </div>
+
+                <div class="option-group">
+                    <label for="def-pos" class="field-label">Default Position (Embedded only)</label>
+                    <select id="def-pos">
+                        <option value="top-left">Top Left</option>
+                        <option value="top-right">Top Right</option>
+                        <option value="center">Center</option>
+                        <option value="bottom-left">Bottom Left</option>
+                        <option value="bottom-right" selected>Bottom Right</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="option-group proxy-group">
+                <label for="proxy-url" class="field-label">Custom Proxy URL (optional)</label>
+                <input type="url" id="proxy-url" placeholder="https://daltoncabrera.github.io/youtube-video-preview" aria-describedby="proxy-error">
+                <div id="proxy-error" class="field-error" role="alert"></div>
+            </div>
+        </fieldset>
+
+        <div id="save-status" role="status" aria-live="polite"></div>
+    </main>
 
     <script src="popup.js"></script>
 </body>

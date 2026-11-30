@@ -44,7 +44,7 @@ function pipHarness() {
         documentPictureInPicture: { requestWindow: async () => pipWindow }
     };
     const context = vm.createContext({
-        window, console: { log() {}, warn() {}, error() {} },
+        window, document: { querySelector: () => null }, console: { log() {}, warn() {}, error() {} },
         PlaybackState: {
             queue: [], lists: {}, writeChain: Promise.resolve(),
             getActiveItems: () => [], getActiveSourceName: () => 'Queue',
@@ -57,11 +57,13 @@ function pipHarness() {
         escapeHTML: text => text, controlIcon: () => '', setupDelayedMenuClose() {},
         saveLocalStateSafely() {}, getProxyOrigin: () => 'https://example.test',
         openEmbeddedProxy: () => { throw new Error('Unexpected PiP fallback'); },
-        sendRuntimeMessageSafely: message => calls.push(['runtime', message.action]),
+        sendRuntimeMessageSafely: message => {
+            if (message.action !== 'closeZenPreview') calls.push(['runtime', message.action]);
+        },
         setTimeout(fn) { const id = ++timerId; timers.set(id, fn); return id; },
         clearTimeout(id) { timers.delete(id); }
     });
-    vm.runInContext(content.slice(content.indexOf('    function focusOpenerWindow('),
+    vm.runInContext(content.slice(content.indexOf('    let zenTabId ='),
         content.indexOf('    // Build source options HTML for PiP')), context);
     vm.runInContext(content.slice(content.indexOf('    function setupPiPControls('),
         content.indexOf('    // Strategy 3: Embedded Proxy')), context);
@@ -181,6 +183,45 @@ function focusWorker({ failActivation = false } = {}) {
     });
     return { calls, warnings, send: sender => listener({ action: 'focusYouTubeWindow' }, sender, () => {}) };
 }
+
+test('Zen reuses its browser tab after navigation and only closes the owning preview', async () => {
+    const session = {}, tabs = new Map(), closed = [];
+    let nextId = 40, listener;
+    vm.runInNewContext(read('youtube_preview_popup/background.js'), {
+        importScripts() {}, chrome: {
+            runtime: { onMessage: { addListener(fn) { listener = fn; } } },
+            storage: { session: {
+                get: async () => structuredClone(session),
+                set: async data => Object.assign(session, structuredClone(data))
+            } },
+            tabs: {
+                get: async id => tabs.get(id),
+                update: async (id, { url }) => { tabs.get(id).url = url; },
+                remove: async id => { tabs.delete(id); closed.push(id); }
+            },
+            windows: {
+                get: async () => ({ type: 'popup' }), update: async () => {},
+                create: async ({ url }) => {
+                    const id = nextId++;
+                    tabs.set(id, { id, url, windowId: id });
+                    return { tabs: [tabs.get(id)] };
+                }
+            }
+        }
+    });
+    const send = (owner, message) => new Promise(resolve => listener(message, { tab: { id: owner } }, resolve));
+    const open = { action: 'openZenPreview', videoId: 'AAAAAAAAAAA' };
+    const first = await send(1, open);
+    tabs.get(first.tabId).url = 'https://www.youtube.com/watch?v=AAAAAAAAAAA';
+    assert.equal((await send(1, { ...open, videoId: 'BBBBBBBBBBB' })).tabId, first.tabId);
+    const other = await send(2, open);
+    await send(1, { action: 'closeZenPreview' });
+    assert.deepEqual(closed, [first.tabId]);
+    assert.equal(tabs.has(other.tabId), true);
+    tabs.get(other.tabId).url = 'https://example.org/';
+    await send(2, { action: 'closeZenPreview' });
+    assert.deepEqual(closed, [first.tabId]);
+});
 
 test('explicit focus activates the sender tab before focusing its browser window', async () => {
     const h = focusWorker(); h.send({ tab: { id: 7, windowId: 9 } });

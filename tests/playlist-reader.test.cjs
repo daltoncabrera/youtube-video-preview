@@ -54,6 +54,19 @@ test('a declared playable count proves completion despite a terminal token', asy
     assert.equal(result.videos.length, 3); assert.equal(calls, 1);
 });
 
+test('course pagination follows the video section rather than the surrounding page', async () => {
+    const section = { itemSectionRenderer: { contents: [modern(A), continuation('next-videos')] } };
+    const page = html([section, continuation('next-section')], true, { total: 2, hidden: 0 });
+    const result = await reader.load('PLcourse', { fetcher: async (url, options) => {
+        if (!options.body) return { ok: true, text: async () => page };
+        assert.equal(JSON.parse(options.body).continuation, 'next-videos');
+        return { ok: true, json: async () => ({ onResponseReceivedActions: [
+            { appendContinuationItemsAction: { continuationItems: [modern(B)] } }
+        ] }) };
+    } });
+    assert.deepEqual(result.videos.map(video => video.videoId), [A, B]);
+});
+
 test('empty continuation responses cannot masquerade as a complete playlist', async () => {
     for (const response of [{}, { responseContext: {} }, { onResponseReceivedActions: [{ appendContinuationItemsAction: { continuationItems: [] } }] }]) {
         let calls = 0;
@@ -184,4 +197,14 @@ test('a slow first-video Preview waits for another click if native PiP activatio
     activation.isActive = true; await dropdown._handlePreviewClick(event, button);
     assert.equal(previews, 1); assert.equal(requests, 1);
     while (state.pendingWrites) await state.writeChain;
+});
+
+test('missing JSON brace after ytInitialData fails cleanly instead of scanning index -1', () => {
+    assert.throws(() => reader.extractPage('<style>body{color:red}</style><script>var ytInitialData = null;</script>'));
+});
+
+test('malformed INNERTUBE_CONTEXT does not break firstOnly playlist lookup', async () => {
+    const page = html([legacy(A)], false) + '<script>"INNERTUBE_CONTEXT": not-json</script>';
+    const result = await reader.load('PLtest', { firstOnly: true, fetcher: async () => ({ ok: true, text: async () => page }) });
+    assert.deepEqual(result.videos.map(v => v.videoId), [A]);
 });

@@ -1,11 +1,17 @@
 {
     "manifest_version": 3,
-    "name": "Youtube Preview Popup",
-    "description": "Watch and control YouTube videos in a sleek preview popup for a more immersive and cool viewing experience.",
-    "version": "1.6.1",
+    "name": "YouTube Preview Popup",
+    "description": "Watch and control YouTube videos in a sleek preview popup for a more immersive viewing experience.",
+    "version": "1.6.2",
     "action": {
+        "default_title": "YouTube Preview Popup",
         "default_popup": "popup.html",
-        "default_icon": "icon.png"
+        "default_icon": {
+            "16": "icons/icon-16.png",
+            "32": "icons/icon-32.png",
+            "48": "icons/icon-48.png",
+            "128": "icons/icon-128.png"
+        }
     },
     "background": {
         "service_worker": "background.js"
@@ -15,9 +21,10 @@
         "tabs"
     ],
     "icons": {
-        "16": "icon.png",
-        "48": "icon.png",
-        "128": "icon.png"
+        "16": "icons/icon-16.png",
+        "32": "icons/icon-32.png",
+        "48": "icons/icon-48.png",
+        "128": "icons/icon-128.png"
     },
     "content_scripts": [
         {
@@ -40,6 +47,5 @@
             "run_at": "document_start",
             "all_frames": true
         }
-    ],
-    "web_accessible_resources": []
+    ]
 }

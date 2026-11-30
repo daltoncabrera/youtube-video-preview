@@ -82,6 +82,7 @@ async function playbackHarness(worker = workerHarness()) {
 }
 
 function popupHarness(data, options = {}) {
+    let storageListener;
     const elements = {};
     const element = id => elements[id] ||= {
         value: '', style: {}, checked: false, textContent: '', disabled: false,
@@ -97,7 +98,7 @@ function popupHarness(data, options = {}) {
             addEventListener(type, fn) { if (type === 'DOMContentLoaded') fn(); }
         },
         chrome: {
-            storage: { local: {
+            storage: { onChanged: { addListener(fn) { storageListener = fn; } }, local: {
                 get(keys, callback) { const result = structuredClone(data); if (callback) callback(result); return Promise.resolve(result); },
                 set(values, callback) { calls.push(['set', values]); callback?.(); }
             } },
@@ -121,7 +122,8 @@ function popupHarness(data, options = {}) {
         }
     });
     vm.runInContext(read('youtube_preview_popup/popup.js'), context);
-    return { elements, calls, click: () => element('open-preview-btn').handlers.click() };
+    return { elements, calls, storageChanged: (...args) => storageListener(...args),
+        click: () => element('open-preview-btn').handlers.click() };
 }
 
 class Element {
@@ -177,7 +179,7 @@ function hostHarness() {
     context.onYouTubeIframeAPIReady();
     return {
         context, calls, document,
-        message: (data, origin = 'https://www.youtube.com') => listeners.message({ data, origin, source: parent }),
+        message: (data, origin = 'https://www.youtube.com', source = parent) => listeners.message({ data, origin, source }),
         ready: () => context.onPlayerReady({ target: context.player })
     };
 }

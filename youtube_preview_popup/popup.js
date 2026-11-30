@@ -4,6 +4,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const embedRadio = document.querySelector('input[value="embed"]');
     const embedSettings = document.getElementById('embed-settings');
     const proxyInput = document.getElementById('proxy-url');
+    const proxyError = document.getElementById('proxy-error');
     const sizeSelect = document.getElementById('def-size');
     const posSelect = document.getElementById('def-pos');
     const btnPosSelect = document.getElementById('btn-pos');
@@ -13,7 +14,58 @@ document.addEventListener('DOMContentLoaded', () => {
     const clearQueueOnPiPCloseCheckbox = document.getElementById('clear-queue-on-pip-close');
     const restorePromptCheckbox = document.getElementById('restore-preview-prompt');
     const status = document.getElementById('save-status');
+    const queueSummary = document.getElementById('queue-summary');
     const openPreviewBtn = document.getElementById('open-preview-btn');
+
+    let statusTimer = null;
+    let settingsLoaded = false;
+
+    function showStatus(message, isError = false, duration = isError ? 2500 : 1200) {
+        clearTimeout(statusTimer);
+        statusTimer = null;
+        status.textContent = message;
+        status.style.color = isError ? '#ff6b6b' : '#4CAF50';
+        if (duration > 0) {
+            statusTimer = setTimeout(() => {
+                status.textContent = '';
+                status.style.color = '#4CAF50';
+                statusTimer = null;
+            }, duration);
+        }
+    }
+
+    function isValidProxyUrl(rawValue) {
+        const trimmed = String(rawValue || '').trim();
+        if (!trimmed) return true;
+        try {
+            const parsed = new URL(trimmed);
+            if (parsed.protocol === 'https:') return true;
+            return parsed.protocol === 'http:'
+                && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function updateProxyValidation(rawValue) {
+        const valid = isValidProxyUrl(rawValue);
+        if (proxyError) {
+            proxyError.textContent = valid ? '' : 'Enter a valid https:// URL (or leave blank for default).';
+        }
+        proxyInput.setAttribute?.('aria-invalid', valid ? 'false' : 'true');
+        return valid;
+    }
+
+    function updateQueueSummary(data = {}) {
+        if (!queueSummary) return;
+        const queueCount = Array.isArray(data.ytPreviewQueue) ? data.ytPreviewQueue.length : 0;
+        const lists = data.ytPreviewLists && typeof data.ytPreviewLists === 'object' ? Object.values(data.ytPreviewLists) : [];
+        const nonEmptyLists = lists.filter(list => Array.isArray(list?.items) && list.items.length > 0).length;
+        const parts = [];
+        if (queueCount > 0) parts.push(`${queueCount} in queue`);
+        if (nonEmptyLists > 0) parts.push(`${nonEmptyLists} list${nonEmptyLists === 1 ? '' : 's'}`);
+        queueSummary.textContent = parts.length ? parts.join(' · ') : 'Queue empty';
+    }
 
     // Handle Open Preview button click
     openPreviewBtn.addEventListener('click', async () => {
@@ -26,8 +78,8 @@ document.addEventListener('DOMContentLoaded', () => {
             let source = null;
             let index = 0;
 
-            const queue = data.ytPreviewQueue || [];
-            const lists = data.ytPreviewLists || {};
+            const queue = Array.isArray(data.ytPreviewQueue) ? data.ytPreviewQueue : [];
+            const lists = data.ytPreviewLists && typeof data.ytPreviewLists === 'object' ? data.ytPreviewLists : {};
             const listIds = Object.keys(lists);
 
             const savedSource = data.ytPreviewActiveSource;
@@ -48,7 +100,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 source = 'queue';
                 index = 0;
             } else if (listIds.length > 0) {
-                const lastListId = listIds.reverse().find(id => lists[id]?.items?.length);
+                const lastListId = [...listIds].reverse().find(id => lists[id]?.items?.length);
                 const lastList = lists[lastListId];
                 if (lastList && lastList.items && lastList.items.length > 0) {
                     videoId = lastList.items[0];
@@ -58,12 +110,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             if (!videoId) {
-                status.textContent = "No videos in queue or lists";
-                status.style.color = '#ff6b6b';
-                setTimeout(() => {
-                    status.textContent = "";
-                    status.style.color = '#4CAF50';
-                }, 2000);
+                showStatus('No videos in queue or lists', true, 2000);
                 return;
             }
 
@@ -86,9 +133,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     .filter(tab => isSupportedYouTubeUrl(tab.url));
 
                 if (ytTabs.length === 0) {
-                    // No YouTube tab open - open YouTube with params to trigger PiP
+                    // No YouTube tab open - open YouTube with params to trigger preview
                     await chrome.tabs.create({
-                        url: `https://www.youtube.com/?ytPreviewAutoOpen=${videoId}&source=${encodeURIComponent(source)}&index=${index}`
+                        url: `https://www.youtube.com/?ytPreviewAutoOpen=${encodeURIComponent(videoId)}&source=${encodeURIComponent(source)}&index=${index}`
                     });
                 } else {
                     // Send message to first YouTube tab and focus it
@@ -113,8 +160,7 @@ document.addEventListener('DOMContentLoaded', () => {
             window.close();
         } catch (error) {
             console.warn('[YouTube Preview] Could not open preview:', error);
-            status.textContent = 'Could not open Preview. Reload YouTube and try again.';
-            status.style.color = '#ff6b6b';
+            showStatus('Could not open Preview. Reload YouTube and try again.', true, 0);
         } finally {
             openPreviewBtn.disabled = false;
         }
@@ -124,14 +170,24 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const url = new URL(value);
             return url.protocol === 'https:' && url.hostname === 'www.youtube.com'
-                && !url.pathname.startsWith('/embed/');
+                && !url.pathname.startsWith('/embed/')
+                && !url.searchParams.has('preview_popup');
         } catch (_) {
             return false;
         }
     }
 
     // Load saved settings
-    chrome.storage.local.get(['strategy', 'proxyUrl', 'defSize', 'defPos', 'btnPos', 'autoSkip', 'repeatMode', 'shuffleMode', 'clearQueueOnPiPClose', 'restorePreviewPromptDisabled'], (result) => {
+    chrome.storage.onChanged.addListener((changes, namespace) => {
+        if (namespace === 'local' && (changes.ytPreviewQueue || changes.ytPreviewLists)) {
+            chrome.storage.local.get(['ytPreviewQueue', 'ytPreviewLists'], updateQueueSummary);
+        }
+    });
+    chrome.storage.local.get([
+        'strategy', 'proxyUrl', 'defSize', 'defPos', 'btnPos',
+        'autoSkip', 'repeatMode', 'shuffleMode', 'clearQueueOnPiPClose',
+        'restorePreviewPromptDisabled', 'ytPreviewQueue', 'ytPreviewLists'
+    ], (result = {}) => {
         // Default to 'pip' if not set
         const strategy = result.strategy || 'pip';
 
@@ -147,6 +203,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         if (result.proxyUrl) proxyInput.value = result.proxyUrl;
+        updateProxyValidation(proxyInput.value);
         if (result.defSize) sizeSelect.value = result.defSize;
         if (result.defPos) posSelect.value = result.defPos;
         if (result.btnPos) btnPosSelect.value = result.btnPos;
@@ -158,6 +215,8 @@ document.addEventListener('DOMContentLoaded', () => {
         shuffleCheckbox.checked = (result.shuffleMode === true);
         clearQueueOnPiPCloseCheckbox.checked = (result.clearQueueOnPiPClose === true);
         restorePromptCheckbox.checked = (result.restorePreviewPromptDisabled !== true);
+        updateQueueSummary(result);
+        settingsLoaded = true;
     });
 
     // Handle Radio Change
@@ -175,7 +234,14 @@ document.addEventListener('DOMContentLoaded', () => {
     embedRadio.addEventListener('change', handleRadioChange);
 
     // Handle Input/Select Changes
-    proxyInput.addEventListener('input', () => debounceSave());
+    proxyInput.addEventListener('input', () => {
+        if (updateProxyValidation(proxyInput.value)) debounceSave();
+        else clearTimeout(timeout);
+    });
+    proxyInput.addEventListener('blur', () => {
+        clearTimeout(timeout);
+        if (updateProxyValidation(proxyInput.value)) triggerSave();
+    });
     sizeSelect.addEventListener('change', triggerSave);
     posSelect.addEventListener('change', triggerSave);
     btnPosSelect.addEventListener('change', triggerSave);
@@ -188,10 +254,14 @@ document.addEventListener('DOMContentLoaded', () => {
     let timeout;
     function debounceSave() {
         clearTimeout(timeout);
-        timeout = setTimeout(triggerSave, 500);
+        timeout = setTimeout(triggerSave, 400);
     }
 
     function triggerSave() {
+        if (!settingsLoaded) return;
+        const trimmedProxy = String(proxyInput.value || '').trim();
+        if (!updateProxyValidation(trimmedProxy)) return;
+
         // Correct strategy logic based on radio
         let strategy = 'pip'; // Default
         if (embedRadio.checked) strategy = 'embed';
@@ -199,7 +269,7 @@ document.addEventListener('DOMContentLoaded', () => {
         else if (pipRadio.checked) strategy = 'pip';
         saveSettings({
             strategy,
-            proxyUrl: proxyInput.value,
+            proxyUrl: trimmedProxy,
             defSize: sizeSelect.value,
             defPos: posSelect.value,
             btnPos: btnPosSelect.value,
@@ -212,9 +282,20 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function saveSettings(settings) {
-        chrome.storage.local.set(settings, () => {
-            status.textContent = "Saved!";
-            setTimeout(() => { status.textContent = ""; }, 1000);
-        });
+        try {
+            const maybePromise = chrome.storage.local.set(settings, () => {
+                if (chrome.runtime?.lastError) {
+                    showStatus('Could not save settings.', true);
+                    return;
+                }
+                showStatus('Saved!');
+            });
+            if (maybePromise && typeof maybePromise.catch === 'function') {
+                maybePromise.catch(() => showStatus('Could not save settings.', true));
+            }
+        } catch (error) {
+            console.warn('[YouTube Preview] Could not save settings:', error);
+            showStatus('Could not save settings.', true);
+        }
     }
 });

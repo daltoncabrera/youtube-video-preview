@@ -2,6 +2,21 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { popupHarness, A, B } = require('./helpers.cjs');
 
+test('an open popup reflects queue and list updates and removal', () => {
+    const data = {};
+    const h = popupHarness(data);
+    const summary = h.elements['queue-summary'];
+    data.ytPreviewQueue = [A, B];
+    h.storageChanged({ ytPreviewQueue: { newValue: [A, B] } }, 'local');
+    assert.equal(summary.textContent, '2 in queue');
+    data.ytPreviewLists = { saved: { items: [B] } };
+    h.storageChanged({ ytPreviewLists: { newValue: data.ytPreviewLists } }, 'local');
+    assert.equal(summary.textContent, '2 in queue · 1 list');
+    delete data.ytPreviewQueue;
+    h.storageChanged({ ytPreviewQueue: { oldValue: [A, B] } }, 'local');
+    assert.equal(summary.textContent, '1 list');
+});
+
 test('clearing queue on PiP close defaults off and can be saved and loaded', () => {
     const h = popupHarness({}); const checkbox = h.elements['clear-queue-on-pip-close'];
     assert.equal(checkbox.checked, false);
@@ -91,4 +106,43 @@ test('failure to focus a window does not report an already opened preview as fai
     await h.click();
     assert.ok(h.calls.some(call => call[0] === 'close'));
     assert.equal(h.elements['save-status'].textContent, '');
+});
+
+test('popup skips Zen preview popup windows when choosing a receiver', async () => {
+    const h = popupHarness({ ytPreviewQueue: [A] }, {
+        activeUrl: `https://www.youtube.com/watch?v=${A}&preview_popup=1`,
+        otherTabs: [{ id: 4, url: 'https://www.youtube.com/' }]
+    });
+    await h.click();
+    assert.equal(h.calls.find(call => call[0] === 'send')[1], 4);
+});
+
+test('popup rejects unsafe or malformed proxy URLs and accepts valid https/localhost URLs', () => {
+    const h = popupHarness({});
+    const proxyInput = h.elements['proxy-url'];
+    const proxyError = h.elements['proxy-error'];
+
+    for (const invalid of ['javascript:alert(1)', 'not-a-url', 'http://evil.example/player']) {
+        proxyInput.value = invalid;
+        proxyInput.handlers.blur();
+        assert.equal(h.calls.filter(c => c[0] === 'set').length, 0, `Should not save ${invalid}`);
+        assert.match(proxyError.textContent, /valid https:\/\//);
+    }
+
+    proxyInput.value = '  https://my-proxy.example/?v=  ';
+    proxyInput.handlers.blur();
+    assert.equal(h.calls.filter(c => c[0] === 'set').at(-1)[1].proxyUrl, 'https://my-proxy.example/?v=');
+    assert.equal(proxyError.textContent, '');
+
+    proxyInput.value = 'http://localhost:8080/?v=';
+    proxyInput.handlers.blur();
+    assert.equal(h.calls.filter(c => c[0] === 'set').at(-1)[1].proxyUrl, 'http://localhost:8080/?v=');
+});
+
+test('popup displays a summary of queued videos and saved lists', () => {
+    const h = popupHarness({
+        ytPreviewQueue: [A, B],
+        ytPreviewLists: { list_1: { name: 'Mix', items: [A] }, list_2: { name: 'Empty', items: [] } }
+    });
+    assert.equal(h.elements['queue-summary'].textContent, '2 in queue · 1 list');
 });

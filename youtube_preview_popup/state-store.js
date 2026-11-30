@@ -6,16 +6,45 @@
         'ytPreviewActiveSource', 'ytPreviewCurrentIndex', 'ytPreviewCurrentVideoId',
         'ytPreviewStateRevision'
     ];
+    const MAX_CACHED_TITLES = 500;
     const clone = value => JSON.parse(JSON.stringify(value));
     const validVideo = value => typeof value === 'string' && /^[A-Za-z0-9_-]{11}$/.test(value);
     const videos = values => [...new Set((Array.isArray(values) ? values : []).filter(validVideo))];
+    const sanitizeTitles = (rawTitles) => {
+        const clean = {};
+        if (!rawTitles || typeof rawTitles !== 'object' || Array.isArray(rawTitles)) return clean;
+        for (const [id, title] of Object.entries(rawTitles)) {
+            if (id !== '__proto__' && validVideo(id) && typeof title === 'string' && title.length > 0) {
+                clean[id] = title;
+            }
+        }
+        return clean;
+    };
+    const pruneTitles = (state) => {
+        const entries = Object.entries(state.ytVideoTitles);
+        if (entries.length <= MAX_CACHED_TITLES) return;
+        const referenced = new Set(state.ytPreviewQueue);
+        for (const list of Object.values(state.ytPreviewLists)) {
+            for (const id of list.items) referenced.add(id);
+        }
+        if (state.ytPreviewCurrentVideoId) referenced.add(state.ytPreviewCurrentVideoId);
+        const kept = {};
+        for (const [id, title] of entries) {
+            if (referenced.has(id)) kept[id] = title;
+        }
+        const remainingBudget = Math.max(0, MAX_CACHED_TITLES - Object.keys(kept).length);
+        if (remainingBudget > 0) {
+            const unreferenced = entries.filter(([id]) => !referenced.has(id)).slice(-remainingBudget);
+            for (const [id, title] of unreferenced) kept[id] = title;
+        }
+        state.ytVideoTitles = kept;
+    };
 
     function normalize(input = {}) {
         const state = {
             ytPreviewQueue: videos(input.ytPreviewQueue),
             ytPreviewLists: {},
-            ytVideoTitles: input.ytVideoTitles && typeof input.ytVideoTitles === 'object' && !Array.isArray(input.ytVideoTitles)
-                ? { ...input.ytVideoTitles } : {},
+            ytVideoTitles: sanitizeTitles(input.ytVideoTitles),
             ytPreviewActiveSource: typeof input.ytPreviewActiveSource === 'string'
                 && (input.ytPreviewActiveSource === 'queue' || input.ytPreviewActiveSource.startsWith('list:'))
                 ? input.ytPreviewActiveSource : null,
@@ -42,6 +71,7 @@
                 : Math.max(0, Math.min(state.ytPreviewCurrentIndex, items.length - 1));
             state.ytPreviewCurrentVideoId = items[state.ytPreviewCurrentIndex];
         }
+        pruneTitles(state);
         return state;
     }
 
@@ -114,20 +144,26 @@
 
     function applyPatch(input, patch) {
         const state = normalize(input);
-        applyEdits(state.ytPreviewQueue, patch.queue);
-        for (const change of patch.lists || []) {
-            if (typeof change.id !== 'string' || change.id === '__proto__') continue;
+        if (!patch || typeof patch !== 'object') return state;
+        applyEdits(state.ytPreviewQueue, Array.isArray(patch.queue) ? patch.queue : []);
+        for (const change of Array.isArray(patch.lists) ? patch.lists : []) {
+            if (!change || typeof change.id !== 'string' || change.id === '__proto__') continue;
             if (change.type === 'delete') delete state.ytPreviewLists[change.id];
-            else if (change.type === 'create' && !Object.hasOwn(state.ytPreviewLists, change.id)) {
-                state.ytPreviewLists[change.id] = clone(change.list);
+            else if (change.type === 'create'
+                && !Object.hasOwn(state.ytPreviewLists, change.id)
+                && change.list && typeof change.list.name === 'string') {
+                state.ytPreviewLists[change.id] = {
+                    name: change.list.name,
+                    items: videos(change.list.items)
+                };
             } else if (change.type === 'update' && Object.hasOwn(state.ytPreviewLists, change.id)) {
                 const list = state.ytPreviewLists[change.id];
                 if (typeof change.name === 'string') list.name = change.name;
-                applyEdits(list.items, change.edits);
+                applyEdits(list.items, Array.isArray(change.edits) ? change.edits : []);
             }
         }
-        Object.assign(state.ytVideoTitles, patch.titles);
-        if (patch.selection) {
+        Object.assign(state.ytVideoTitles, sanitizeTitles(patch.titles));
+        if (patch.selection && typeof patch.selection === 'object') {
             state.ytPreviewActiveSource = patch.selection.source;
             state.ytPreviewCurrentVideoId = patch.selection.videoId;
             state.ytPreviewCurrentIndex = patch.selection.index;
