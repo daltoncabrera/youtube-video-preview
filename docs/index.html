@@ -164,6 +164,25 @@
             return /^https:\/\/([a-z0-9-]+\.)?youtube\.com$/i.test(origin);
         }
 
+        function getParentTargetOrigin() {
+            try {
+                const refOrigin = new URL(document.referrer).origin;
+                if (isAllowedYouTubeOrigin(refOrigin)) return refOrigin;
+            } catch (_) {
+                // A missing or opaque referrer is possible in standalone or PiP mode.
+            }
+            return '*';
+        }
+
+        function postToParent(payload) {
+            if (!window.parent || window.parent === window) return;
+            try {
+                window.parent.postMessage(payload, getParentTargetOrigin());
+            } catch (_) {
+                // Ignore if parent frame is no longer reachable.
+            }
+        }
+
         function executePlayerCommand(command) {
             if (!playerReady || !player || !command) {
                 pendingPlayerCommand = command;
@@ -237,16 +256,16 @@
             }
 
             function onPlayerStateChange(event) {
-                // YT.PlayerState.ENDED = 0
-                if (event.data === YT.PlayerState.ENDED) {
+                const endedState = YT.PlayerState?.ENDED ?? 0;
+                const playingState = YT.PlayerState?.PLAYING ?? 1;
+                const pausedState = YT.PlayerState?.PAUSED ?? 2;
+                if (event.data === endedState) {
                     // Notify parent window that video has ended (for auto-play next)
-                    let parentOrigin = '*';
-                    try {
-                        parentOrigin = new URL(document.referrer).origin;
-                    } catch (_) {
-                        // A missing referrer is possible in standalone player mode.
-                    }
-                    window.parent.postMessage({ action: 'videoEnded' }, parentOrigin);
+                    postToParent({ action: 'videoEnded' });
+                } else if (event.data === playingState) {
+                    postToParent({ action: 'playbackState', state: 'playing' });
+                } else if (event.data === pausedState) {
+                    postToParent({ action: 'playbackState', state: 'paused' });
                 }
             }
 
