@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const reader = require('../youtube_preview_popup/playlist-reader.js');
-const { content, playbackHarness, A, B, C, D, E } = require('./helpers.cjs');
+const { read, content, playbackHarness, A, B, C, D, E } = require('./helpers.cjs');
 
 const legacy = id => ({ playlistVideoRenderer: { videoId: id, title: { simpleText: id } } });
 const modern = id => ({ lockupViewModel: { contentId: id, contentType: 'LOCKUP_CONTENT_TYPE_VIDEO',
@@ -16,7 +16,7 @@ function html(items, config = true, counts = null) {
     } }] } }, metadata: { playlistMetadataRenderer: { title: 'A playlist' } } };
     if (counts) {
         data.header = { playlistHeaderRenderer: { numVideosText: { simpleText: `${counts.total} videos` } } };
-        data.alerts = [{ alertRenderer: { text: { simpleText: `${counts.hidden} unavailable videos are hidden` } } }];
+        data.alerts = counts.alerts || [{ alertRenderer: { text: { simpleText: `${counts.hidden} unavailable videos are hidden` } } }];
         if (counts.duplicate) data.alerts.push(data.alerts[0]);
     }
     return `<script>var ytInitialData = ${JSON.stringify(data)};</script>` + (config
@@ -53,6 +53,61 @@ test('a declared playable count proves completion despite a terminal token', asy
     } });
     assert.equal(result.videos.length, 3); assert.equal(calls, 1);
 });
+
+test('Liked videos with an unnumbered hidden-video notice imports all playable pages', async () => {
+    const initial = html([legacy(A), continuation('more')], true, { total: 192, alerts: [
+        { alertWithButtonRenderer: { text: { runs: [{ text: 'Se ocultaron los ' }, { text: 'videos no disponibles' }] } } }
+    ] });
+    const load = data => reader.load('LL', { fetcher: async (url, options) => options.body
+        ? { ok: true, json: async () => data }
+        : { ok: true, text: async () => initial } });
+    const result = await load({ onResponseReceivedActions: [{ appendContinuationItemsAction: {
+        continuationItems: [modern(B), modern(C)]
+    } }] });
+    assert.deepEqual(result.videos.map(video => video.videoId), [A, B, C]);
+    await assert.rejects(load({ responseContext: {} }), /complete/);
+});
+
+test('a numbered notice takes precedence over a generic hidden-video notice in either order', () => {
+    const generic = { alertRenderer: { text: { simpleText: 'Unavailable videos are hidden' } } };
+    const exact = { alertRenderer: { text: { simpleText: '2 unavailable videos are hidden' } } };
+    for (const alerts of [[generic, exact], [exact, generic]]) {
+        assert.equal(reader.extractPage(html([legacy(A)], false, { total: 3, alerts })).expectedVideos, 1);
+    }
+});
+
+for (const stalled of [false, true]) {
+    test(`account playlist pagination ${stalled ? 'rejects a stalled native request' : 'waits for the last native page'} and removes its frame`, async () => {
+        let time = 0, removed = false;
+        const marker = {};
+        const list = {
+            querySelector() {
+                if (time <= 1000) return marker;
+                return null;
+            },
+            querySelectorAll() {
+                const ids = time < 1000 ? [A] : time < 5000 || stalled ? [A, B] : [A, B, C];
+                return ids.map(id => ({ href: `https://www.youtube.com/watch?v=${id}&list=LL`,
+                    textContent: id, closest: () => list }));
+            }
+        };
+        const frame = {
+            style: {}, setAttribute() {}, remove() { removed = true; },
+            contentDocument: { querySelectorAll: () => list.querySelectorAll(),
+                documentElement: { scrollHeight: 100 }, defaultView: { scrollTo() {} } }
+        };
+        const context = vm.createContext({ URL, AbortSignal, Date: { now: () => time },
+            setTimeout(resolve, ms) { time += ms; resolve(); },
+            document: { createElement: () => frame, body: { appendChild() {} } } });
+        vm.runInContext(read('youtube_preview_popup/playlist-reader.js'), context);
+        const promise = context.YTPreviewPlaylist.load('LL', { fetcher: async (url, options) => options.body
+            ? { ok: true, json: async () => ({ responseContext: {} }) }
+            : { ok: true, text: async () => html([legacy(A), continuation('private-page')]) } });
+        if (stalled) await assert.rejects(promise, /No videos were added/);
+        else assert.deepEqual(Array.from((await promise).videos, video => video.videoId), [A, B, C]);
+        assert.equal(removed, true);
+    });
+}
 
 test('course pagination follows the video section rather than the surrounding page', async () => {
     const section = { itemSectionRenderer: { contents: [modern(A), continuation('next-videos')] } };
@@ -151,7 +206,7 @@ for (const action of ['queue-insert', 'queue-append', 'queue-playlist']) {
         const dropdown = { dataset: {}, style: {}, addEventListener() {} };
         const wrapper = { dataset: { videoId: '', playlistId: 'PLtest', previewUrl: 'https://www.youtube.com/playlist?list=PLtest' },
             _previewContainer: { querySelector: () => null } };
-        const context = vm.createContext({ PlaybackState: state, showNotification() {}, detectYouTubePlaylist: () => null,
+        const context = vm.createContext({ PlaybackState: state, hasValidExtensionContext: () => true, showNotification() {}, detectYouTubePlaylist: () => null,
             openPreview: url => opened.push(url), YTPreviewPlaylist: { async load(id, options) {
                 requests.push({ id, options });
                 return { videos: options.firstOnly ? [{ videoId: D, title: 'First' }] : [{ videoId: D }, { videoId: E }] };
@@ -185,7 +240,7 @@ test('a slow first-video Preview waits for another click if native PiP activatio
     const wrapper = { dataset: { videoId: '', playlistId: 'PLtest', previewUrl: '/playlist?list=PLtest' },
         _previewContainer: { querySelector: () => null } };
     const activation = { isActive: false };
-    const context = vm.createContext({ PlaybackState: state, navigator: { userActivation: activation }, currentStrategy: 'pip',
+    const context = vm.createContext({ PlaybackState: state, hasValidExtensionContext: () => true, navigator: { userActivation: activation }, currentStrategy: 'pip',
         showNotification() {}, detectYouTubePlaylist: () => null, openPreview: () => { previews++; },
         YTPreviewPlaylist: { async load() { requests++; return { videos: [{ videoId: D }] }; } } });
     const start = content.indexOf('    function setupDropdownEvents(');

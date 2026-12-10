@@ -1,4 +1,4 @@
-// Read playlist metadata without navigating or executing the returned page.
+// Read playlist metadata without navigating the user's tab.
 (() => {
     const validVideo = id => typeof id === 'string' && /^[\w-]{11}$/.test(id);
     const text = value => value?.simpleText || value?.content || value?.runs?.map(run => run.text).join('') || '';
@@ -42,17 +42,25 @@
         const count = (legacyCount?.[1] || countText?.match(/[\d.,\s]+/)?.[0])?.trim();
         let expectedVideos = count && /^(?:\d+|\d{1,3}(?:[.,\s]\d{3})+)$/.test(count)
             ? Number(count.replace(/\D/g, '')) : null;
+        let unknownHiddenCount = false;
         for (const alert of data.alerts || []) {
-            const message = text((alert.alertWithButtonRenderer || alert.alertRenderer)?.text);
+            const message = text((alert.alertWithButtonRenderer || alert.alertRenderer)?.text).replace(/\s+/g, ' ').trim();
+            if (/^(?:Se (?:ocultaron|han ocultado) (?:los )?v[ií]deos no disponibles|Unavailable videos are hidden)[.!]?$/i.test(message)) {
+                unknownHiddenCount = true;
+            }
             const hidden = message.match(/^\s*(\d[\d.,]*)\s+unavailable\s+videos?\s+(?:are|is)\s+hidden[.!]?\s*$/i)
                 || message.match(/^\s*Se\s+(?:ocult[oó]|ocultaron|han\s+ocultado)\s+(\d[\d.,]*)\s+v[ií]deos?\s+no\s+disponibles?[.!]?\s*$/i)
                 || message.match(/^\s*(\d[\d.,]*)\s+v[ií]deos?\s+indispon[ií]ve(?:l|is)\s+(?:est[aá]o|foram)\s+ocultos?[.!]?\s*$/i)
                 || message.match(/^\s*(\d[\d.,]*)\s+vid[eé]os?\s+indisponibles?\s+(?:sont|est)\s+masqu[eé]es?[.!]?\s*$/i);
             if (hidden && expectedVideos !== null) {
                 expectedVideos = Math.max(0, expectedVideos - Number(hidden[1].replace(/\D/g, '')));
+                unknownHiddenCount = false;
                 break;
             }
         }
+        // The displayed total includes hidden entries. Without their count,
+        // only the playlist's own pagination can tell us when to finish.
+        if (unknownHiddenCount && expectedVideos !== 0) expectedVideos = null;
         // A course can have a second continuation for the surrounding page.
         // Only the continuation beside the video rows paginates the playlist.
         const sections = tab?.content?.sectionListRenderer?.contents || [];
@@ -88,6 +96,62 @@
         };
         walk(root);
         return { videos, continuation };
+    }
+    // Account playlists can return their first page but omit the entries in a
+    // direct continuation request. Let YouTube paginate its own signed-in view.
+    async function readAccountPlaylist(playlistId, loaded, expectedVideos) {
+        const frame = document.createElement('iframe');
+        frame.src = 'https://www.youtube.com/playlist?list=' + encodeURIComponent(playlistId);
+        frame.tabIndex = -1;
+        frame.inert = true;
+        frame.setAttribute('aria-hidden', 'true');
+        frame.style.cssText = 'position:fixed;top:0;left:0;width:800px;height:600px;opacity:0;pointer-events:none;border:0';
+        document.body.appendChild(frame);
+        const rowSelector = 'yt-lockup-view-model h3 a[href], ytd-playlist-video-renderer a#video-title[href]';
+        const listSelector = 'ytd-playlist-video-list-renderer, yt-item-section-renderer, ytd-item-section-renderer';
+        let lastCount = 0, requestedAtCount = 0, changedAt = Date.now();
+        const started = changedAt;
+        try {
+            while (Date.now() - changedAt < 20000 && Date.now() - started < 180000) {
+                await new Promise(resolve => setTimeout(resolve, 250));
+                const doc = frame.contentDocument;
+                if (!doc) continue;
+                const first = Array.from(doc.querySelectorAll(rowSelector)).find(anchor => {
+                    const params = new URL(anchor.href).searchParams;
+                    return params.get('list') === playlistId && params.get('v') === loaded[0].videoId;
+                });
+                const list = first?.closest(listSelector);
+                if (!list) continue;
+                const rows = new Map();
+                for (const anchor of list.querySelectorAll(rowSelector)) {
+                    const params = new URL(anchor.href).searchParams;
+                    const id = params.get('v');
+                    if (params.get('list') === playlistId && validVideo(id) && !rows.has(id)) {
+                        rows.set(id, { videoId: id, title: anchor.textContent.trim() });
+                    }
+                }
+                if (rows.size !== lastCount) {
+                    lastCount = rows.size;
+                    changedAt = Date.now();
+                }
+                const next = list.querySelector('yt-continuation-item-view-model, ytd-continuation-item-renderer');
+                // A continuation may disappear while its request is pending.
+                // Require new rows after that request before declaring the end.
+                if (next) requestedAtCount = rows.size;
+                const complete = expectedVideos === null
+                    ? !next && rows.size > Math.max(loaded.length, requestedAtCount) && Date.now() - changedAt >= 1500
+                    : rows.size === expectedVideos;
+                if (complete) {
+                    const videos = Array.from(rows.values());
+                    if (loaded.every((video, index) => videos[index]?.videoId === video.videoId)) return videos;
+                    throw new Error('The playlist changed during import. Please try again.');
+                }
+                doc.defaultView.scrollTo(0, doc.documentElement.scrollHeight);
+            }
+            throw new Error('YouTube could not finish loading the playlist. No videos were added.');
+        } finally {
+            frame.remove();
+        }
     }
     async function load(playlistId, { firstOnly = false, fetcher = fetch } = {}) {
         if (!/^[\w-]{2,150}$/.test(playlistId || '')) throw new Error('Invalid playlist.');
@@ -125,7 +189,12 @@
             const actions = [...(data.onResponseReceivedActions || []), ...(data.onResponseReceivedEndpoints || [])];
             const items = actions.flatMap(action => action.appendContinuationItemsAction?.continuationItems
                 || action.reloadContinuationItemsCommand?.continuationItems || []);
-            if (!items.length) throw new Error('Could not load the complete playlist. No videos were added.');
+            if (!items.length) {
+                if (typeof document !== 'undefined' && (playlistId === 'LL' || playlistId === 'WL')) {
+                    return { videos: await readAccountPlaylist(playlistId, videos, page.expectedVideos), title: page.title };
+                }
+                throw new Error('YouTube did not return the next page of the complete playlist. No videos were added.');
+            }
             const next = extractItems(items);
             if (!next.videos.length && !next.continuation) throw new Error('Could not load the complete playlist. No videos were added.');
             const previousSize = seen.size;
@@ -136,7 +205,7 @@
             token = next.continuation;
         }
         if (page.expectedVideos !== null && videos.length < page.expectedVideos) {
-            throw new Error('Could not load the complete playlist. No videos were added.');
+            throw new Error(`Could not load the complete playlist (${videos.length} of ${page.expectedVideos} videos). No videos were added.`);
         }
         return { videos, title: page.title };
     }

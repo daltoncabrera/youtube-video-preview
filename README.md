@@ -55,7 +55,7 @@ npm test
 
 The regression suite covers queue/list edits, concurrent tab writes, playback selection persistence, shuffle/repeat, popup recovery, and player commands/errors. Chrome and the YouTube player API are simulated in these tests. Native PiP, real playback, ads, and YouTube DOM compatibility still require a Chrome smoke test.
 
-After changing extension files, reload the extension and then reload existing YouTube tabs so they receive the updated content scripts. The hosted player changes under `docs/` also need to be published to your configured host before the extension uses them.
+After changing extension files, reload the extension. It reconnects the Preview controls in open YouTube tabs. When upgrading from a version that requires a page refresh, a tab with active playback or text input offers a reload button. The hosted player changes under `docs/` also need to be published to your configured host before the extension uses them.
 
 Keyboard navigation: focus a video card to reveal Preview, press Arrow Down on Preview to enter its dropdown, use Tab to move through actions, and Escape to close the dropdown.
 

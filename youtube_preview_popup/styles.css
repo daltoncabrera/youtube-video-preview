@@ -189,7 +189,7 @@ ytd-playlist-renderer:hover .yt-preview-wrapper,
 ytd-compact-playlist-renderer:hover .yt-preview-wrapper,
 ytd-reel-item-renderer:hover .yt-preview-wrapper,
 ytd-rich-grid-slim-media:hover .yt-preview-wrapper,
-yt-lockup-view-model:hover .yt-preview-wrapper {
+:is(yt-lockup-view-model, ytm-shorts-lockup-view-model, ytm-shorts-lockup-view-model-v2):hover .yt-preview-wrapper {
     display: block !important;
 }
 
@@ -199,19 +199,39 @@ yt-lockup-view-model:hover .yt-preview-wrapper {
 .yt-preview-wrapper.bottom-left { bottom: 8px; left: 8px; top: auto; right: auto; }
 .yt-preview-wrapper.bottom-right { bottom: 8px; right: 8px; top: auto; left: auto; }
 
-/* Keyboard users reach this control directly after the visible card title. */
+/* Keep the title's tab order while drawing the button over its own image. */
+:is(yt-lockup-view-model, ytm-shorts-lockup-view-model, ytm-shorts-lockup-view-model-v2) {
+    anchor-scope: --yt-preview-thumbnail;
+}
+.yt-preview-thumbnail-anchor {
+    anchor-name: --yt-preview-thumbnail;
+}
+:is(yt-lockup-view-model, ytm-shorts-lockup-view-model, ytm-shorts-lockup-view-model-v2):not(:focus-within) .yt-preview-wrapper.by-title:not(.floating) {
+    display: none !important;
+}
 .yt-preview-wrapper.by-title:not(.floating) {
-    position: relative;
-    inset: auto;
+    position: fixed;
+    position-anchor: --yt-preview-thumbnail;
+    inset: calc(var(--yt-preview-image-top, anchor(top)) + 10px) auto auto calc(var(--yt-preview-image-left, anchor(left)) + 10px);
     width: max-content;
-    transform: none;
+}
+.yt-preview-wrapper.by-title:is(.top-right, .bottom-right):not(.floating) {
+    left: auto;
+    right: calc(var(--yt-preview-image-right, anchor(right)) + 10px);
+}
+.yt-preview-wrapper.by-title:is(.bottom-left, .bottom-right):not(.floating) {
+    top: auto;
+    bottom: calc(var(--yt-preview-image-bottom, anchor(bottom)) + 8px);
+}
+.yt-preview-wrapper.by-title.center:not(.floating) {
+    left: var(--yt-preview-image-center, anchor(center));
 }
 
 :is(ytd-thumbnail, yt-thumbnail-view-model, #thumbnail, ytd-rich-item-renderer,
     ytd-grid-video-renderer, ytd-compact-video-renderer, ytd-video-renderer,
     ytd-playlist-video-renderer, ytd-playlist-panel-video-renderer,
     ytd-playlist-renderer, ytd-compact-playlist-renderer,
-    ytd-reel-item-renderer, yt-lockup-view-model):focus-within .yt-preview-wrapper,
+    ytd-reel-item-renderer, yt-lockup-view-model, ytm-shorts-lockup-view-model, ytm-shorts-lockup-view-model-v2):focus-within .yt-preview-wrapper,
 .yt-preview-wrapper:focus-within {
     display: block !important;
 }

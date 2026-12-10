@@ -13,6 +13,65 @@ function enqueueWrite(task) {
     return transaction;
 }
 
+function prepareOpenPreviewDocument(updating) {
+    if (!document.body || globalThis.ytPreviewPageActive || location.pathname.startsWith('/embed/')
+        || new URLSearchParams(location.search).has('preview_popup')) return false;
+
+    const hadControls = Boolean(document.querySelector('.yt-preview-wrapper, .yt-preview-import-btns'));
+    const released = !window.dispatchEvent(new Event('yt-preview-reconnect', { cancelable: true }));
+    if (!updating || !hadControls || released) return true;
+
+    // Versions before in-place reconnection keep intercepting clicks. Only
+    // those documents need a refresh. Let the user choose its timing if they
+    // are watching media or editing text.
+    const media = [...document.querySelectorAll('video, audio')];
+    if (window.documentPictureInPicture?.window || document.querySelector('.yt-preview-embed-overlay')
+        || media.some(el => !el.paused && !el.ended)
+        || /^\/(watch|shorts|live)(\/|$)/.test(location.pathname)
+        || document.activeElement?.matches('input, textarea, [contenteditable="true"]')) {
+        if (document.getElementById('yt-preview-reconnect-button')) return false;
+        const button = document.createElement('button');
+        button.id = 'yt-preview-reconnect-button';
+        button.type = 'button';
+        button.textContent = 'Reload this tab to reconnect YouTube Preview';
+        Object.assign(button.style, { position: 'fixed', bottom: '16px', right: '16px',
+            zIndex: '2147483647', padding: '10px', cursor: 'pointer' });
+        button.addEventListener('click', () => location.reload(), { once: true });
+        document.body.appendChild(button);
+    } else {
+        location.reload();
+    }
+    return false;
+}
+
+// Chrome leaves existing documents open when an unpacked extension is reloaded.
+// Target the probed document so a concurrent navigation gets only its normal
+// manifest injection. Discarded tabs will also load the manifest scripts normally.
+chrome.runtime.onInstalled?.addListener(async ({ reason }) => {
+    if (reason !== 'install' && reason !== 'update') return;
+    const tabs = await chrome.tabs.query({ url: 'https://www.youtube.com/*' });
+    await Promise.all(tabs.filter(tab => !tab.discarded).map(async tab => {
+        try {
+            const [frame] = await chrome.scripting.executeScript({
+                target: { tabId: tab.id },
+                func: prepareOpenPreviewDocument,
+                args: [reason === 'update']
+            });
+            if (!frame?.result) return;
+            const target = { tabId: tab.id, documentIds: [frame.documentId] };
+            const scripts = chrome.runtime.getManifest().content_scripts;
+            const main = scripts.find(entry => entry.js.includes('content.js'));
+            await chrome.scripting.insertCSS({ target, files: main.css });
+            await chrome.scripting.executeScript({
+                target, files: ['preview-interactions.js', ...main.js]
+            });
+        } catch (error) {
+            // The tab or document may have disappeared between the probe and injection.
+            console.debug('[Preview] Could not reconnect open YouTube tab:', error.message);
+        }
+    }));
+});
+
 // A YouTube navigation can sever window.opener even while Zen keeps playing.
 // Browser tab IDs survive that navigation and service-worker suspension.
 async function setZenPreview(owner, videoId) {

@@ -316,13 +316,23 @@ if (window.location.pathname.startsWith('/embed/')) {
         }
     };
     injectStyles();
-} else {
+} else if (!globalThis.ytPreviewPageActive) {
 
     // --- YouTube Preview Popup Content Script ---
+    globalThis.ytPreviewPageActive = true;
+    const pageBindings = new AbortController();
 
     const PREVIEW_BTN_CLASS = "yt-preview-button";
     const PREVIEW_WRAPPER_CLASS = "yt-preview-wrapper";
     const PREVIEW_VIDEO_LINK_SELECTOR = 'a[href*="/watch?v="], a[href*="/shorts/"], a[href*="/live/"], a[href*="/playlist?list="]';
+    const DESCRIPTION_SELECTOR = '#description, #description-inline-expander, ytd-watch-metadata, '
+        + 'ytd-text-inline-expander, ytd-structured-description-content-renderer, .metadata-snippet-container';
+    const LOCKUP_SELECTOR = 'yt-lockup-view-model, ytm-shorts-lockup-view-model, ytm-shorts-lockup-view-model-v2';
+    const CARD_SELECTOR = LOCKUP_SELECTOR + ', ytd-rich-item-renderer, ytd-grid-video-renderer, '
+        + 'ytd-compact-video-renderer, ytd-video-renderer, ytd-playlist-renderer, ytd-compact-playlist-renderer, '
+        + 'ytd-playlist-video-renderer, ytd-playlist-panel-video-renderer, ytd-reel-item-renderer, ytd-rich-grid-slim-media';
+    const THUMBNAIL_SELECTOR = 'ytd-thumbnail, yt-thumbnail-view-model, #thumbnail, '
+        + 'a.yt-lockup-view-model__content-image, a.ytLockupViewModelContentImage, a.reel-item-endpoint[href*="/shorts/"]';
     const Z_INDEX_POPUP = 2147483647;
     const VALID_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
     const previewWrappersByHost = new WeakMap();
@@ -1456,12 +1466,12 @@ if (window.location.pathname.startsWith('/embed/')) {
         subtree: true
     });
 
-    window.addEventListener('resize', () => restoreFloatingPreviewControls());
+    window.addEventListener('resize', () => restoreFloatingPreviewControls(), { signal: pageBindings.signal });
     window.addEventListener('yt-navigate-finish', () => {
         restoreFloatingPreviewControls();
         scheduleThumbnailScan();
         injectPlaylistPanelButtons();
-    });
+    }, { signal: pageBindings.signal });
 
     function restoreFloatingPreviewControls(exceptHost = null) {
         document.querySelectorAll(`.${PREVIEW_WRAPPER_CLASS}.floating`).forEach((wrapper) => {
@@ -1475,10 +1485,14 @@ if (window.location.pathname.startsWith('/embed/')) {
     // user's first click.
     document.body.addEventListener('pointerover', (e) => {
         if (!e.target || !e.target.closest) return;
-        const thumbnail = e.target.closest(
-            'ytd-thumbnail, yt-thumbnail-view-model, #thumbnail, '
-            + 'a.yt-lockup-view-model__content-image, ytd-reel-item-renderer'
-        );
+        if (e.target.closest(DESCRIPTION_SELECTOR)) return;
+        // YouTube's hover player can cover the image before the pointer enters
+        // it. Use the underlying card's control rather than creating a copy.
+        const hoverPlayer = e.target.closest('ytd-video-preview');
+        const thumbnail = hoverPlayer
+            ? document.elementsFromPoint(e.clientX, e.clientY).find(element =>
+                !hoverPlayer.contains(element) && element.matches(THUMBNAIL_SELECTOR))
+            : e.target.closest(THUMBNAIL_SELECTOR) || e.target.closest('ytd-reel-item-renderer');
         const activeFloatingControl = e.target.closest(`.${PREVIEW_WRAPPER_CLASS}.floating`);
 
         if (thumbnail) {
@@ -1489,32 +1503,21 @@ if (window.location.pathname.startsWith('/embed/')) {
             }
 
             if (anchor) {
-                const card = thumbnail.closest(
-                    'ytd-rich-item-renderer, ytd-grid-video-renderer, ytd-compact-video-renderer, '
-                    + 'ytd-video-renderer, ytd-playlist-video-renderer, '
-                    + 'ytd-playlist-panel-video-renderer, ytd-reel-item-renderer, '
-                    + 'ytd-rich-grid-slim-media, yt-lockup-view-model'
-                );
-                const previewHost = card?.querySelector(
-                    'ytd-thumbnail, yt-thumbnail-view-model, #thumbnail, '
-                    + 'a.yt-lockup-view-model__content-image'
-                ) || thumbnail;
+                const card = thumbnail.closest(CARD_SELECTOR);
+                const previewHost = card?.querySelector(THUMBNAIL_SELECTOR) || thumbnail;
                 restoreFloatingPreviewControls(previewHost);
-                if (!previewHost.querySelector(`.${PREVIEW_WRAPPER_CLASS}`)) {
-                    createPreviewButton(previewHost, anchor.getAttribute('href'));
-                }
-                const activeWrapper = previewWrappersByHost.get(previewHost);
-                if (activeWrapper?._floatAboveYouTube) activeWrapper._floatAboveYouTube(e);
+                createPreviewButton(previewHost, anchor.getAttribute('href'));
+                previewWrappersByHost.get(previewHost)?._floatAboveYouTube?.(e);
             }
         } else if (activeFloatingControl) {
             restoreFloatingPreviewControls(activeFloatingControl._previewHost);
         }
-    }, true); // Capture phase
+    }, { capture: true, signal: pageBindings.signal }); // Capture phase
 
     // YouTube hides decorative thumbnails from assistive technology. Place
     // the control after the accessible title in those cards' tab order.
     function accessibleCardTitle(thumbnail) {
-        const card = thumbnail.closest('yt-lockup-view-model');
+        const card = thumbnail.closest(LOCKUP_SELECTOR);
         if (!card || card.closest('[aria-hidden="true"]')) return null;
         const title = card.querySelector('h3 a[href]');
         return title && !title.closest('[aria-hidden="true"]') ? title : null;
@@ -1522,17 +1525,71 @@ if (window.location.pathname.startsWith('/embed/')) {
 
     document.body.addEventListener('focusin', event => {
         const title = event.target.closest?.('h3 a[href]');
-        const thumbnail = title?.closest('yt-lockup-view-model')?.querySelector('yt-thumbnail-view-model');
+        const thumbnail = title?.closest(LOCKUP_SELECTOR)?.querySelector(THUMBNAIL_SELECTOR);
         if (thumbnail && title === accessibleCardTitle(thumbnail)) {
             createPreviewButton(thumbnail, title.getAttribute('href'));
         }
-    });
+    }, { signal: pageBindings.signal });
+
+    // On older Chromium versions use the focused card's viewport coordinates
+    // for the same keyboard control. Pointer hover uses the floating layer.
+    if (typeof CSS !== 'undefined' && !CSS.supports('anchor-scope', '--yt-preview-thumbnail')) {
+        let frame = 0;
+        let lastCard, lastBounds;
+        const updateKeyboardAnchor = () => {
+            frame = 0;
+            if (pageBindings.signal.aborted) return;
+            const card = document.activeElement?.closest(LOCKUP_SELECTOR);
+            const thumbnail = card?.querySelector('.yt-preview-thumbnail-anchor');
+            if (!thumbnail) {
+                lastCard = null;
+                return;
+            }
+            const rect = thumbnail.getBoundingClientRect();
+            const right = document.documentElement.clientWidth - rect.right;
+            const bottom = document.documentElement.clientHeight - rect.bottom;
+            const bounds = [rect.left, rect.top, right, bottom, rect.width];
+            if (card !== lastCard || bounds.some((n, i) => n !== lastBounds[i])) {
+                card.style.setProperty('--yt-preview-image-top', `${rect.top}px`);
+                card.style.setProperty('--yt-preview-image-left', `${rect.left}px`);
+                card.style.setProperty('--yt-preview-image-right', `${right}px`);
+                card.style.setProperty('--yt-preview-image-bottom', `${bottom}px`);
+                card.style.setProperty('--yt-preview-image-center', `${rect.left + rect.width / 2}px`);
+                lastCard = card;
+                lastBounds = bounds;
+            }
+            // Follow layout shifts as well as scrolling while the card has focus.
+            frame = requestAnimationFrame(updateKeyboardAnchor);
+        };
+        document.body.addEventListener('focusin', () => {
+            if (!frame) updateKeyboardAnchor();
+        }, { signal: pageBindings.signal });
+    }
 
     // Periodic cleanup/check
-    setInterval(processThumbnails, 5000);
+    const thumbnailTimer = setInterval(processThumbnails, 5000);
 
     // Check for playlist panel on watch pages
-    setInterval(injectPlaylistPanelButtons, 4000);
+    const playlistPanelTimer = setInterval(injectPlaylistPanelButtons, 4000);
+
+    window.addEventListener('yt-preview-reconnect', event => {
+        if (hasValidExtensionContext()) return;
+        event.preventDefault();
+        pageBindings.abort();
+        observer.disconnect();
+        clearTimeout(thumbnailScanTimer);
+        clearInterval(thumbnailTimer);
+        clearInterval(playlistPanelTimer);
+        stopMiniPlayerWatcher();
+        thumbnailBatchId++;
+        document.querySelectorAll('.yt-preview-wrapper').forEach(wrapper => {
+            if (!wrapper._previewHost) return;
+            wrapper._previewPointerActive = false;
+            if (wrapper.classList.contains('floating')) wrapper._restoreFloatingPreview();
+            wrapper.remove();
+        });
+        document.querySelectorAll('.yt-preview-import-btns').forEach(element => element.remove());
+    }, { signal: pageBindings.signal });
 
     let thumbnailBatchId = 0;
 
@@ -1543,6 +1600,7 @@ if (window.location.pathname.startsWith('/embed/')) {
         const seenTargets = new Set();
 
         links.forEach((anchor) => {
+            if (anchor.closest(DESCRIPTION_SELECTOR) || anchor.closest('ytd-video-preview')) return;
             const hasImg = anchor.querySelector('img') || anchor.querySelector('yt-image');
             // Shorts renderers are different, sometimes ytd-rich-grid-slim-media or ytd-reel-item-renderer
             const parentThumbnail = anchor.closest('ytd-thumbnail')
@@ -1603,19 +1661,9 @@ if (window.location.pathname.startsWith('/embed/')) {
 
     // --- Button Injection (with Dropdown) ---
     function createPreviewButton(targetContainer, videoUrl) {
-        if (!PlaybackState.persistedState) return;
+        if (!PlaybackState.persistedState || targetContainer.closest(DESCRIPTION_SELECTOR)) return;
         // Determine the most stable parent to inject into.
-        const card = targetContainer.closest('ytd-rich-item-renderer')
-            || targetContainer.closest('ytd-grid-video-renderer')
-            || targetContainer.closest('ytd-compact-video-renderer')
-            || targetContainer.closest('ytd-video-renderer')
-            || targetContainer.closest('ytd-playlist-renderer')
-            || targetContainer.closest('ytd-compact-playlist-renderer')
-            || targetContainer.closest('ytd-playlist-video-renderer')
-            || targetContainer.closest('ytd-playlist-panel-video-renderer')
-            || targetContainer.closest('ytd-reel-item-renderer')
-            || targetContainer.closest('ytd-rich-grid-slim-media')
-            || targetContainer.closest('yt-lockup-view-model');
+        const card = targetContainer.closest(CARD_SELECTOR);
 
         const container = card || targetContainer;
         // Keep the control in the thumbnail's own stacking context. YouTube adds
@@ -1623,10 +1671,7 @@ if (window.location.pathname.startsWith('/embed/')) {
         // button appended to the outer card.
         // Playlist renderers can expose multiple video links that previously
         // resolved to different hosts and produced two Preview controls.
-        const buttonHost = card?.querySelector(
-            'ytd-thumbnail, yt-thumbnail-view-model, #thumbnail, '
-            + 'a.yt-lockup-view-model__content-image'
-        ) || targetContainer;
+        const buttonHost = card?.querySelector(THUMBNAIL_SELECTOR) || targetContainer;
         const hiddenThumbnail = buttonHost.closest('[aria-hidden="true"]');
         const titleAnchor = hiddenThumbnail && accessibleCardTitle(buttonHost);
         if (hiddenThumbnail && !titleAnchor) return;
@@ -1740,6 +1785,7 @@ if (window.location.pathname.startsWith('/embed/')) {
 
         const mountWrapper = () => {
             const title = buttonHost.closest('[aria-hidden="true"]') && accessibleCardTitle(buttonHost);
+            buttonHost.classList.toggle('yt-preview-thumbnail-anchor', Boolean(title));
             wrapper.classList.toggle('by-title', Boolean(title));
             if (title) title.after(wrapper);
             else buttonHost.appendChild(wrapper);
@@ -1761,6 +1807,10 @@ if (window.location.pathname.startsWith('/embed/')) {
         const pointInsideRect = (point, rect) => Boolean(point && rect
             && point.x >= rect.left && point.x <= rect.right
             && point.y >= rect.top && point.y <= rect.bottom);
+        const pointerOverThumbnail = point => point?.target instanceof Node && (
+            host.contains(point.target)
+            || (point.target.closest?.('ytd-video-preview') && pointInsideRect(point, anchorRect))
+        );
 
         const getVisibleThumbnailRect = () => {
             const candidates = [host, ...host.querySelectorAll('yt-image, img')]
@@ -1919,7 +1969,7 @@ if (window.location.pathname.startsWith('/embed/')) {
             restoreTimer = setTimeout(() => {
                 const pointerTarget = lastPointer?.target;
                 const stillInside = pointerTarget instanceof Node
-                    && (host.contains(pointerTarget) || wrapper.contains(pointerTarget));
+                    && (pointerOverThumbnail(lastPointer) || wrapper.contains(pointerTarget));
 
                 if (stillInside) {
                     keepPreviewAlive();
@@ -1932,7 +1982,7 @@ if (window.location.pathname.startsWith('/embed/')) {
         const handlePointerMove = (event) => {
             if (!isFloating) return;
             lastPointer = { x: event.clientX, y: event.clientY, target: event.target };
-            const insideThumbnail = event.target instanceof Node && host.contains(event.target);
+            const insideThumbnail = pointerOverThumbnail(lastPointer);
             const insideCurrentCard = pointInsideRect(lastPointer, cardRect);
             const insidePreview = event.target instanceof Node && wrapper.contains(event.target);
 
@@ -1963,12 +2013,7 @@ if (window.location.pathname.startsWith('/embed/')) {
                 return;
             }
             anchorRect = getVisibleThumbnailRect();
-            const card = host.closest(
-                'ytd-rich-item-renderer, ytd-grid-video-renderer, ytd-compact-video-renderer, '
-                + 'ytd-video-renderer, ytd-playlist-renderer, ytd-compact-playlist-renderer, '
-                + 'ytd-playlist-video-renderer, ytd-playlist-panel-video-renderer, '
-                + 'ytd-reel-item-renderer, ytd-rich-grid-slim-media, yt-lockup-view-model'
-            );
+            const card = host.closest(CARD_SELECTOR);
             cardRect = (card || host).getBoundingClientRect();
             isFloating = true;
             wrapper.classList.add('floating');
@@ -1984,7 +2029,7 @@ if (window.location.pathname.startsWith('/embed/')) {
         wrapper._restoreFloatingPreview = restore;
         wrapper._previewHost = host;
 
-        host.addEventListener('mouseenter', floatAboveYouTube);
+        host.addEventListener('mouseenter', floatAboveYouTube, { signal: pageBindings.signal });
         wrapper.addEventListener('mouseenter', () => clearTimeout(restoreTimer));
 
         // Keep the complete pointer sequence inside the extension control.
@@ -2164,12 +2209,18 @@ if (window.location.pathname.startsWith('/embed/')) {
             event.stopPropagation();
         });
 
+        const canUseControls = () => {
+            if (hasValidExtensionContext()) return true;
+            showNotification('Preview disconnected. If it does not reconnect, reload this tab.');
+            return false;
+        };
+
         const handleClick = async (e, selectedButton) => {
             e.preventDefault();
             e.stopPropagation();
 
             const btn = selectedButton || e.target.closest('[data-action]');
-            if (!btn?.dataset.action) return;
+            if (!btn?.dataset.action || !canUseControls()) return;
 
             const action = btn.dataset.action;
             let videoId = wrapper.dataset.videoId;
@@ -2184,6 +2235,7 @@ if (window.location.pathname.startsWith('/embed/')) {
                 showNotification(action === 'queue-playlist' ? 'Loading playlist…' : 'Loading first playlist video…');
                 try {
                     const result = await YTPreviewPlaylist.load(playlistId, { firstOnly: action !== 'queue-playlist' });
+                    if (!canUseControls()) return;
                     if (action === 'queue-playlist') {
                         const added = PlaybackState.queueAppendMany(result.videos);
                         showNotification(added ? `Added ${added} playlist video${added === 1 ? '' : 's'} to queue`
@@ -4591,7 +4643,7 @@ if (window.location.pathname.startsWith('/embed/')) {
         if (existingOverlay) {
             // Reuse existing overlay: Just update the Iframe and sync controls
             const iframe = existingOverlay.querySelector('iframe');
-            if (iframe) {
+            if (iframe && existingOverlay._setPausedState) {
                 loadVideoWithoutReplacingFrame(iframe, videoId);
                 PlaybackState.currentVideoId = videoId;
                 existingOverlay._setPausedState?.(false);
@@ -4599,7 +4651,7 @@ if (window.location.pathname.startsWith('/embed/')) {
                 existingOverlay._updateEmbedSidebar?.();
                 return; // Done
             } else {
-                // Should not happen, but if iframe missing, remove and recreate
+                // Rebuild an incomplete overlay or one owned by an invalidated script.
                 existingOverlay.dispatchEvent(new Event('yt-preview-cleanup'));
                 existingOverlay.remove();
             }

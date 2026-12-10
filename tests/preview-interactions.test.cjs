@@ -3,6 +3,26 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const { read, content, playbackHarness, D, B } = require('./helpers.cjs');
 
+test('thumbnail scans skip image links in video descriptions and result snippets', () => {
+    const added = [];
+    const links = ['#description', '.metadata-snippet-container', 'ytd-thumbnail'].map(region => ({
+        closest(selector) { return selector.split(/,\s*/).includes(region) ? this : null; },
+        querySelector: selector => selector === 'img' ? {} : null,
+        getAttribute: () => '/watch?v=' + D
+    }));
+    const context = vm.createContext({
+        document: { querySelectorAll: () => links },
+        PlaybackState: { persistedState: {} }, PREVIEW_VIDEO_LINK_SELECTOR: 'a',
+        createPreviewButton: target => added.push(target)
+    });
+    vm.runInContext(content.slice(content.indexOf('    const DESCRIPTION_SELECTOR'),
+        content.indexOf('    const Z_INDEX_POPUP')), context);
+    vm.runInContext(content.slice(content.indexOf('    function processThumbnails()'),
+        content.indexOf('    function getPreviewTarget')), context);
+    context.processThumbnails();
+    assert.deepEqual(added, [links[2]]);
+});
+
 async function harness() {
     const { state, worker } = await playbackHarness();
     const listeners = new Map(), timers = new Map(), calls = []; let timerId = 0, siteEvents = 0, lastDelay;
@@ -29,11 +49,12 @@ async function harness() {
     }
     const outside = { closest: () => null };
     const context = vm.createContext({
+        AbortController,
         window: { addEventListener(type, fn) {
             if (!listeners.has(type)) listeners.set(type, []);
             listeners.get(type).push(fn);
         } },
-        PlaybackState: state, PREVIEW_WRAPPER_CLASS: 'yt-preview-wrapper',
+        PlaybackState: state, hasValidExtensionContext: () => true, PREVIEW_WRAPPER_CLASS: 'yt-preview-wrapper',
         showNotification() {}, detectYouTubePlaylist: () => null,
         openPreview: url => calls.push(url), buildDropdownHTML: () => 'new menu',
         document: { querySelectorAll: () => [dropdown] },
@@ -121,6 +142,27 @@ test('a recycled thumbnail cannot enqueue or preview a different video from the 
     assert.ok(!h.state.queue.includes('EEEEEEEEEEE'));
 });
 
+test('Preview Now still opens when hovering rewrites the same video URL during a click', async () => {
+    const h = await harness();
+    const button = h.button('preview-now');
+    h.wrapper.dataset.previewUrl = '/watch?v=' + D;
+    h.fire('pointerdown', button);
+    h.wrapper.dataset.previewUrl += '&t=4&pp=tracking';
+    h.fire('pointerup', button); h.fire('click', button);
+    assert.deepEqual(h.calls, ['https://www.youtube.com/watch?v=' + D]);
+    assert.equal(h.siteEvents(), 0);
+});
+
+test('a press cannot follow a recycled card into another playlist with the same first video', async () => {
+    const h = await harness();
+    const button = h.button('preview-now');
+    h.wrapper.dataset.playlistId = 'PLone';
+    h.fire('pointerdown', button);
+    h.wrapper.dataset.playlistId = 'PLtwo';
+    h.fire('pointerup', button); h.fire('click', button);
+    assert.deepEqual(h.calls, []);
+});
+
 test('a recycled playlist card without a video ID cannot change playlists during a press', async () => {
     const h = await harness(); const button = h.button('queue-append');
     h.wrapper.dataset.videoId = ''; h.wrapper.dataset.previewUrl = '/playlist?list=PLone';
@@ -166,4 +208,17 @@ test('right-clicking or middle-clicking the preview button does not poison later
     h.fire('auxclick', h.button('queue-append'), 1, { button: 1 });
     assert.equal(h.fire('click', h.outside), false);
     assert.equal(h.siteEvents(), 2);
+});
+
+test('a click during extension reload gives feedback before changing the queue', async () => {
+    const h = await harness();
+    const queue = [...h.state.queue];
+    const messages = [];
+    h.context.hasValidExtensionContext = () => false;
+    h.context.showNotification = message => messages.push(message);
+    h.fire('click', h.button('preview-now'), 0);
+    assert.deepEqual([...h.state.queue], queue);
+    assert.equal(h.state.currentVideoId, B);
+    assert.equal(h.calls.length, 0);
+    assert.match(messages[0], /reload this tab/i);
 });

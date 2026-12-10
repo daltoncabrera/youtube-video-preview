@@ -47,7 +47,7 @@ async function dropdownAction(state, action, videoId) {
     const start = content.indexOf('    function setupDropdownEvents(');
     const end = content.indexOf('    // Refresh all dropdowns', start);
     const context = vm.createContext({
-        PlaybackState: state, setTimeout() {}, showNotification() {}, refreshAllDropdowns() {},
+        PlaybackState: state, hasValidExtensionContext: () => true, setTimeout() {}, showNotification() {}, refreshAllDropdowns() {},
         detectYouTubePlaylist: () => null, openPreview() {}
     });
     vm.runInContext(content.slice(start, end), context);
@@ -232,7 +232,7 @@ for (const entry of ['single', 'dropdown']) {
             const wrapper = { dataset: { videoId: D, videoTitle: '' }, _previewContainer: { querySelector: () => null } };
             const dropdown = { dataset: {}, style: {}, handlers: {}, addEventListener(type, callback) { this.handlers[type] = callback; } };
             const context = vm.createContext({
-                PlaybackState: state, setTimeout() {}, showNotification() {}, refreshAllDropdowns() {},
+                PlaybackState: state, hasValidExtensionContext: () => true, setTimeout() {}, showNotification() {}, refreshAllDropdowns() {},
                 detectYouTubePlaylist: () => null, openPreview: url => { opened = url; }
             });
             const name = entry === 'single' ? 'addSingleVideo' : 'setupDropdownEvents';
@@ -290,7 +290,7 @@ for (const action of ['queue-insert', 'queue-append']) {
         const start = content.indexOf('    function setupDropdownEvents(');
         const end = content.indexOf('    // Refresh all dropdowns', start);
         const context = vm.createContext({
-            PlaybackState: state, showNotification() {}, detectYouTubePlaylist: () => null,
+            PlaybackState: state, hasValidExtensionContext: () => true, showNotification() {}, detectYouTubePlaylist: () => null,
             openPreview() { previews++; }
         });
         vm.runInContext(content.slice(start, end), context); context.setupDropdownEvents(wrapper, dropdown);

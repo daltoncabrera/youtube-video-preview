@@ -365,3 +365,35 @@ test('PiP play/pause state resets on Next navigation and syncs with iframe playb
     });
     assert.equal(pauseBtn.title, 'Pause');
 });
+
+test('extension reload reconnects a released document and defers a legacy watch-page refresh', () => {
+    const page = new EventTarget();
+    let reloads = 0;
+    const buttons = [];
+    const location = { pathname: '/watch', search: '?v=AAAAAAAAAAA', reload() { reloads++; } };
+    const document = {
+        body: { appendChild: el => buttons.push(el) },
+        querySelector: selector => selector.includes('.yt-preview-wrapper') ? {} : null,
+        querySelectorAll: () => [],
+        getElementById: id => buttons.find(el => el.id === id),
+        createElement: () => Object.assign(new EventTarget(), { style: {} })
+    };
+    const ctx = vm.createContext({ Event, URLSearchParams, document, window: page, location,
+        chrome: { runtime: { onMessage: { addListener() {} } } }, importScripts() {} });
+    vm.runInContext(read('youtube_preview_popup/background.js'), ctx);
+    page.addEventListener('yt-preview-reconnect', e => e.preventDefault(), { once: true });
+    assert.equal(ctx.prepareOpenPreviewDocument(true), true);
+    assert.equal(buttons.length, 0);
+    assert.equal(ctx.prepareOpenPreviewDocument(true), false);
+    assert.equal(ctx.prepareOpenPreviewDocument(true), false);
+    assert.equal(buttons.length, 1);
+    assert.equal(reloads, 0);
+    buttons[0].dispatchEvent(new Event('click'));
+    assert.equal(reloads, 1);
+    location.pathname = '/feed/playlists';
+    assert.equal(ctx.prepareOpenPreviewDocument(true), false);
+    assert.equal(reloads, 2);
+    ctx.ytPreviewPageActive = true;
+    assert.equal(ctx.prepareOpenPreviewDocument(true), false);
+    assert.equal(reloads, 2);
+});
